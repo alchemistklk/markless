@@ -7,7 +7,9 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::document::{InlineStyle, LineType};
 
-const READER_HEADING: Color = Color::Magenta;
+// Match Codex's built-in ANSI heading slot. Rex Alchemy owns both colors.
+const READER_HEADING: Color = Color::Blue; // ANSI 4
+const READER_LINK: Color = Color::LightBlue; // ANSI 12
 
 /// Get the style for a given line type.
 ///
@@ -166,10 +168,10 @@ fn inline_style(base: Style, inline: InlineStyle, reader: bool) -> Style {
         if inline.fg.is_none() {
             if inline.line_art {
                 style = style.fg(Color::DarkGray);
+            } else if inline.link {
+                style = style.fg(READER_LINK);
             } else if inline.code || inline.math {
                 style = style.fg(Color::Green);
-            } else if inline.link {
-                style = style.fg(Color::Blue);
             } else if inline.strong && base.fg != Some(READER_HEADING) {
                 style = style.fg(Color::Yellow);
             }
@@ -395,11 +397,11 @@ mod tests {
             },
             true,
         );
-        assert_eq!(link.fg, Some(Color::Blue));
+        assert_eq!(link.fg, Some(Color::LightBlue));
         assert!(link.add_modifier.contains(Modifier::UNDERLINED));
         for level in 1..=6 {
             let style = line_style(&LineType::Heading(level), true);
-            assert_eq!(style.fg, Some(Color::Magenta));
+            assert_eq!(style.fg, Some(Color::Blue));
             assert_ne!(style.fg, link.fg);
             assert_eq!(style.add_modifier.contains(Modifier::BOLD), level <= 3);
             assert_eq!(style.add_modifier.contains(Modifier::ITALIC), level >= 3);
@@ -424,7 +426,12 @@ mod tests {
         let base = Style::default();
         assert_eq!(inline_style(base, strong, true).fg, Some(Color::Yellow));
         assert_eq!(inline_style(base, code, true).fg, Some(Color::Green));
-        assert_eq!(inline_style(base, link, true).fg, Some(Color::Blue));
+        assert_eq!(inline_style(base, link, true).fg, Some(Color::LightBlue));
+        let code_link = InlineStyle { code: true, ..link };
+        assert_eq!(
+            inline_style(base, code_link, true).fg,
+            Some(Color::LightBlue)
+        );
         let explicit = InlineStyle {
             fg: Some(InlineColor {
                 r: 52,
