@@ -11,6 +11,29 @@ use crate::document::{InlineStyle, LineType};
 ///
 /// Uses semantic ANSI colors that respect the terminal's theme.
 pub fn style_for_line_type(line_type: &LineType) -> Style {
+    line_style(line_type, crate::reader_mode())
+}
+
+fn line_style(line_type: &LineType, reader: bool) -> Style {
+    if reader {
+        // Keep the terminal foreground for prose and let Rex supply the Alchemy palette.
+        return match line_type {
+            LineType::Heading(level) => {
+                Style::default().fg(Color::Blue).add_modifier(match level {
+                    1 => Modifier::BOLD | Modifier::UNDERLINED,
+                    2 => Modifier::BOLD,
+                    3 => Modifier::BOLD | Modifier::ITALIC,
+                    _ => Modifier::ITALIC,
+                })
+            }
+            LineType::BlockQuote => Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+            LineType::HorizontalRule => Style::default().fg(Color::DarkGray),
+            LineType::Image | LineType::Math => Style::default().fg(Color::Green),
+            _ => Style::default(),
+        };
+    }
     let light_bg = crate::highlight::is_light_background();
     match line_type {
         // Headings - bold with distinct colors per level
@@ -109,6 +132,10 @@ pub fn style_for_line_type(line_type: &LineType) -> Style {
 
 /// Get the style for an inline span, merged with a base line style.
 pub fn style_for_inline(base: Style, inline: InlineStyle) -> Style {
+    inline_style(base, inline, crate::reader_mode())
+}
+
+fn inline_style(base: Style, inline: InlineStyle, reader: bool) -> Style {
     let mut style = base;
 
     if let Some(fg) = inline.fg {
@@ -128,6 +155,21 @@ pub fn style_for_inline(base: Style, inline: InlineStyle) -> Style {
     }
     if inline.strikethrough {
         style = style.add_modifier(Modifier::CROSSED_OUT);
+    }
+    if reader {
+        if inline.link {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        if inline.fg.is_none() {
+            if inline.code || inline.math {
+                style = style.fg(Color::Green);
+            } else if inline.link {
+                style = style.fg(Color::Blue);
+            } else if inline.strong && base.fg != Some(Color::Blue) {
+                style = style.fg(Color::Yellow);
+            }
+        }
+        return style;
     }
     if inline.link {
         style = style.add_modifier(Modifier::UNDERLINED);
@@ -338,9 +380,56 @@ mod tests {
     use crate::document::InlineColor;
 
     #[test]
+    fn reader_uses_codex_heading_levels_and_terminal_foreground() {
+        assert_eq!(line_style(&LineType::Paragraph, true), Style::default());
+        for level in 1..=6 {
+            let style = line_style(&LineType::Heading(level), true);
+            assert_eq!(style.fg, Some(Color::Blue));
+            assert_eq!(style.add_modifier.contains(Modifier::BOLD), level <= 3);
+            assert_eq!(style.add_modifier.contains(Modifier::ITALIC), level >= 3);
+            assert_eq!(
+                style.add_modifier.contains(Modifier::UNDERLINED),
+                level == 1
+            );
+        }
+    }
+
+    #[test]
+    fn reader_preserves_explicit_colors_and_distinguishes_inline_roles() {
+        let strong = InlineStyle {
+            strong: true,
+            ..InlineStyle::default()
+        };
+        let code = InlineStyle {
+            code: true,
+            ..strong
+        };
+        let link = InlineStyle {
+            link: true,
+            ..strong
+        };
+        let base = Style::default();
+        assert_eq!(inline_style(base, strong, true).fg, Some(Color::Yellow));
+        assert_eq!(inline_style(base, code, true).fg, Some(Color::Green));
+        assert_eq!(inline_style(base, link, true).fg, Some(Color::Blue));
+        let explicit = InlineStyle {
+            fg: Some(InlineColor {
+                r: 52,
+                g: 105,
+                b: 170,
+            }),
+            ..code
+        };
+        assert_eq!(
+            inline_style(base, explicit, true),
+            inline_style(base, explicit, false)
+        );
+    }
+
+    #[test]
     fn test_heading_styles_are_bold() {
         for level in 1..=6 {
-            let style = style_for_line_type(&LineType::Heading(level));
+            let style = line_style(&LineType::Heading(level), false);
             assert!(style.add_modifier.contains(Modifier::BOLD));
         }
     }
@@ -353,13 +442,13 @@ mod tests {
 
     #[test]
     fn test_code_block_style() {
-        let style = style_for_line_type(&LineType::CodeBlock);
+        let style = line_style(&LineType::CodeBlock, false);
         assert!(style.fg.is_some());
     }
 
     #[test]
     fn test_code_block_not_dim() {
-        let style = style_for_line_type(&LineType::CodeBlock);
+        let style = line_style(&LineType::CodeBlock, false);
         assert!(
             !style.add_modifier.contains(Modifier::DIM),
             "Code blocks should not use DIM modifier for better readability"

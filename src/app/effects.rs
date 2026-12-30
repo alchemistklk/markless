@@ -54,6 +54,7 @@ impl App {
                 }
             }
             Message::ForceReload | Message::FileChanged => {
+                let previous_answer = model.watched_answer_hash();
                 if model.editor_mode {
                     // Don't reload while editing — check for conflict instead
                     if let Some(new_hash) = model.file_disk_hash()
@@ -71,9 +72,18 @@ impl App {
                 } else if matches!(msg, Message::ForceReload) {
                     model.show_toast(ToastLevel::Info, "Reloaded");
                 } else {
+                    if previous_answer != model.watched_answer_hash() {
+                        model.viewport.go_to_top();
+                        model.clear_selection();
+                        model.link_picker_items.clear();
+                        if model.toc_visible && !model.browse_mode {
+                            model.sync_toc_to_viewport();
+                        }
+                    }
                     model.show_toast(ToastLevel::Info, "File changed, reloaded");
                 }
             }
+            Message::GoBack => Self::go_back(model),
             Message::OpenVisibleLinks => {
                 Self::open_visible_links(model);
             }
@@ -197,6 +207,26 @@ impl App {
         Self::follow_resolved_link(model, &url);
     }
 
+    fn go_back(model: &mut Model) {
+        let Some((path, offset, answer)) = model.link_history.last().cloned() else {
+            return;
+        };
+        if let Err(err) = model.load_file(&path) {
+            model.show_toast(ToastLevel::Error, format!("Return failed: {err}"));
+            return;
+        }
+        model.link_history.pop();
+        if answer.is_none() || answer == model.watched_answer_hash() {
+            model.viewport.go_to_line(offset);
+        }
+        if model.browse_mode {
+            Self::sync_browse_state_to_loaded_file(model);
+        } else if model.toc_visible {
+            model.sync_toc_to_viewport();
+        }
+        model.show_toast(ToastLevel::Info, format!("Returned to {}", path.display()));
+    }
+
     fn follow_resolved_link(model: &mut Model, url: &str) {
         if let Some(name) = url.strip_prefix("footnote:") {
             if let Some(target) = model.document.footnote_line(name) {
@@ -229,8 +259,14 @@ impl App {
         }
 
         if let Some((path, anchor)) = resolve_local_file_link(model, url) {
+            let origin = (
+                model.file_path.clone(),
+                model.viewport.offset(),
+                model.watched_answer_hash(),
+            );
             match model.load_file(&path) {
                 Ok(()) => {
+                    model.link_history.push(origin);
                     Self::sync_browse_state_to_loaded_file(model);
                     if let Some(anchor) = anchor {
                         if let Some(target) = model.document.resolve_internal_anchor(&anchor) {
@@ -588,6 +624,13 @@ fn resolve_local_file_link(model: &Model, url: &str) -> Option<(PathBuf, Option<
         return None;
     }
 
+    let decoded = percent_encoding::percent_decode_str(base)
+        .decode_utf8()
+        .ok()?;
+    let base = decoded.as_ref();
+    if base.starts_with("//") || base.contains(char::is_control) {
+        return None;
+    }
     let (path, absolute_like) = if let Some(file_url_path) = parse_file_url_path(base) {
         let absolute_like = file_url_path.is_absolute()
             || is_windows_drive_path(file_url_path.to_string_lossy().as_ref());
@@ -608,10 +651,19 @@ fn resolve_local_file_link(model: &Model, url: &str) -> Option<(PathBuf, Option<
     let resolved = if absolute_like {
         path
     } else {
-        model.base_dir.join(path)
+        let source_dir = model
+            .source_dir
+            .as_ref()
+            .filter(|_| model.reader_root.as_ref() == Some(&model.file_path));
+        source_dir.unwrap_or(&model.base_dir).join(path)
     };
 
-    Some((resolved, anchor.map(str::to_string)))
+    let anchor = anchor.map(|s| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .into_owned()
+    });
+    Some((resolved, anchor))
 }
 
 fn split_link_fragment(url: &str) -> (&str, Option<&str>) {

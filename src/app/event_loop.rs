@@ -170,6 +170,12 @@ impl App {
         let mut model =
             Model::new(effective_file, document, (size.width, size.height)).with_picker(picker);
         model.watch_enabled = self.watch_enabled;
+        if crate::reader_mode() {
+            model.reader_root = Some(model.file_path.clone());
+            model.source_dir = std::env::var_os("MARKLESS_SOURCE_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(Into::into);
+        }
         model.mouse_enabled = self.mouse_enabled;
         model.toc_visible = toc_visible;
         model.image_mode = self.image_mode;

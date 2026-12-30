@@ -324,6 +324,7 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => return Some(Message::GoToTop),
             KeyCode::Char('G') | KeyCode::End => return Some(Message::GoToBottom),
             KeyCode::Char('/') => return Some(Message::StartSearch),
+            KeyCode::Char('m') if crate::reader_mode() => return Some(Message::ToggleMouse),
             KeyCode::Char('w') => return Some(Message::ToggleWatch),
             KeyCode::Char('R' | 'r') => return Some(Message::ForceReload),
             KeyCode::Char('o') => return Some(Message::OpenVisibleLinks),
@@ -382,7 +383,7 @@ impl App {
             // File
             KeyCode::Char('?') | KeyCode::F(1) => Some(Message::ToggleHelp),
 
-            // Search
+            KeyCode::Esc if !model.link_history.is_empty() => Some(Message::GoBack),
             KeyCode::Esc => Some(Message::ClearSearch),
 
             // Quit

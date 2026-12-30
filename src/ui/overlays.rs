@@ -151,6 +151,13 @@ pub fn render_help_overlay(model: &Model, frame: &mut Frame, area: Rect) {
     all_lines.push(Line::raw(format!("  Global: {global_cfg}")));
     all_lines.push(Line::raw(format!("  Local override: {local_cfg}")));
 
+    if crate::reader_mode() {
+        all_lines.push(Line::raw(""));
+        all_lines.push(Line::styled("Reader", section_style));
+        all_lines.push(Line::raw("  m                   Toggle terminal selection"));
+        all_lines.push(Line::raw("  Esc                 Return to previous file"));
+    }
+
     let block = Block::default()
         .title("Help")
         .borders(Borders::ALL)

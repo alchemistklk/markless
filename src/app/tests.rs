@@ -3847,3 +3847,86 @@ fn test_enter_edit_mode_allowed_for_text_file() {
     let model = update(model, Message::EnterEditMode);
     assert!(model.editor_mode, "should enter edit mode for text files");
 }
+
+#[test]
+fn reader_watch_resets_only_changed_root_content() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("answer.md");
+    let first = "first paragraph\n\n".repeat(40);
+    let second = "other paragraph\n\n".repeat(40);
+    let mut model = Model::new(path.clone(), Document::parse(&first).unwrap(), (80, 8));
+    model.watch_enabled = true;
+    model.viewport.go_to_line(8);
+
+    std::fs::write(&path, &second).unwrap();
+    App::handle_message_side_effects(&mut model, &mut None, &Message::FileChanged);
+    assert_eq!(
+        model.viewport.offset(),
+        8,
+        "ordinary watch keeps its offset"
+    );
+
+    model.reader_root = Some(path.clone());
+    App::handle_message_side_effects(&mut model, &mut None, &Message::FileChanged);
+    assert_eq!(model.viewport.offset(), 8, "duplicate notification");
+
+    std::fs::write(&path, &first).unwrap();
+    App::handle_message_side_effects(&mut model, &mut None, &Message::FileChanged);
+    assert_eq!(model.viewport.offset(), 0, "new answer");
+}
+
+#[test]
+fn reader_nested_links_restore_offsets_and_use_source_dir_only_at_root() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("answer.md");
+    let source = dir.path().join("project");
+    let sub = source.join("docs");
+    std::fs::create_dir_all(&sub).unwrap();
+    let child = sub.join("文 件.md");
+    let leaf = sub.join("leaf.md");
+    let answer = format!(
+        "{}[doc](docs/%E6%96%87%20%E4%BB%B6.md)",
+        "line\n\n".repeat(30)
+    );
+    std::fs::write(&root, &answer).unwrap();
+    std::fs::write(&child, format!("{}[leaf](leaf.md)", "body\n\n".repeat(15))).unwrap();
+    std::fs::write(&leaf, "leaf").unwrap();
+    let mut model = Model::new(root.clone(), Document::parse(&answer).unwrap(), (80, 8));
+    model.reader_root = Some(root.clone());
+    model.source_dir = Some(source);
+    model.watch_enabled = true;
+    model.viewport.go_to_bottom();
+    let root_offset = model.viewport.offset();
+    App::handle_message_side_effects(&mut model, &mut None, &Message::OpenVisibleLinks);
+    assert_eq!(model.file_path, child);
+    model.viewport.go_to_bottom();
+    let child_offset = model.viewport.offset();
+    App::handle_message_side_effects(&mut model, &mut None, &Message::OpenVisibleLinks);
+    assert_eq!(model.file_path, leaf);
+
+    let esc = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    model.search_query = Some(String::new());
+    assert!(matches!(
+        App::handle_key(esc, &model),
+        Some(Message::ClearSearch)
+    ));
+    model = update(model, Message::ClearSearch);
+    for (path, offset) in [(&child, child_offset), (&root, root_offset)] {
+        let msg = App::handle_key(esc, &model).unwrap();
+        assert!(matches!(msg, Message::GoBack));
+        model = update(model, msg.clone());
+        App::handle_message_side_effects(&mut model, &mut None, &msg);
+        assert_eq!(&model.file_path, path);
+        assert_eq!(model.viewport.offset(), offset);
+    }
+
+    App::handle_message_side_effects(&mut model, &mut None, &Message::OpenVisibleLinks);
+    std::fs::remove_file(&root).unwrap();
+    App::handle_message_side_effects(&mut model, &mut None, &Message::GoBack);
+    assert_eq!(model.file_path, child, "failed return keeps history");
+    std::fs::write(&root, "new answer\n\n".repeat(40)).unwrap();
+    App::handle_message_side_effects(&mut model, &mut None, &Message::GoBack);
+    assert_eq!(model.file_path, root);
+    assert_eq!(model.viewport.offset(), 0);
+    assert!(model.link_history.is_empty());
+}

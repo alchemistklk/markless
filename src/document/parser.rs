@@ -6,6 +6,7 @@ use std::hash::BuildHasher;
 use anyhow::Result;
 use comrak::nodes::{AstNode, NodeValue, TableAlignment};
 use comrak::{Arena, Options, parse_document};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::types::{
@@ -561,7 +562,7 @@ fn process_node<'a, S: BuildHasher>(
 
             // Render CSV code blocks as tables instead of code blocks
             if language == Some("csv") {
-                let csv_lines = render_csv_as_table(&literal);
+                let csv_lines = render_csv_as_table(&literal, ctx.wrap_width);
                 if !csv_lines.is_empty() {
                     ctx.lines.extend(csv_lines);
                     ctx.lines
@@ -785,7 +786,8 @@ fn process_node<'a, S: BuildHasher>(
         NodeValue::Table(_) => {
             let base_line = ctx.lines.len();
             let link_start = ctx.link_refs.len();
-            let table_lines = render_table(node, &mut ctx.link_refs, &mut ctx.images);
+            let table_lines =
+                render_table(node, ctx.wrap_width, &mut ctx.link_refs, &mut ctx.images);
             ctx.lines.extend(table_lines);
             // Fix up link lines relative to where the table was placed
             for link in &mut ctx.link_refs[link_start..] {
@@ -1336,10 +1338,12 @@ fn quote_prefix(depth: usize) -> String {
 struct TableCellRender {
     text: String,
     spans: Vec<InlineSpan>,
+    links: std::ops::Range<usize>,
 }
 
 fn render_table<'a>(
     table_node: &'a AstNode<'a>,
+    width: usize,
     link_refs: &mut Vec<LinkRef>,
     images: &mut Vec<ImageRef>,
 ) -> Vec<RenderedLine> {
@@ -1347,7 +1351,6 @@ fn render_table<'a>(
         alignments,
         mut rows,
         has_header,
-        row_link_indices: row_links,
     } = collect_table_rows(table_node, link_refs, images);
     if rows.is_empty() {
         return Vec::new();
@@ -1363,6 +1366,7 @@ fn render_table<'a>(
             row.push(TableCellRender {
                 text: String::new(),
                 spans: Vec::new(),
+                links: 0..0,
             });
         }
     }
@@ -1374,6 +1378,9 @@ fn render_table<'a>(
         }
     }
 
+    if table_width(&col_widths) > width {
+        return render_stacked_table(&rows, width, link_refs);
+    }
     let mid = render_table_inner_divider(&col_widths);
 
     let mut lines = Vec::new();
@@ -1381,8 +1388,10 @@ fn render_table<'a>(
         let output_line = lines.len();
         lines.push(render_table_row(row, &col_widths, &alignments));
         // Assign the correct output line to links collected from this row
-        for link_idx in &row_links[idx] {
-            link_refs[*link_idx].line = output_line;
+        for cell in row {
+            for link in &mut link_refs[cell.links.clone()] {
+                link.line = output_line;
+            }
         }
         if has_header && idx == 0 {
             lines.push(RenderedLine::new(mid.clone(), LineType::Table));
@@ -1395,8 +1404,6 @@ struct CollectedTableRows {
     alignments: Vec<TableAlignment>,
     rows: Vec<Vec<TableCellRender>>,
     has_header: bool,
-    /// For each row, the indices into `link_refs` that belong to that row.
-    row_link_indices: Vec<Vec<usize>>,
 }
 
 fn collect_table_rows<'a>(
@@ -1411,7 +1418,6 @@ fn collect_table_rows<'a>(
 
     let mut rows = Vec::new();
     let mut has_header = false;
-    let mut row_links: Vec<Vec<usize>> = Vec::new();
     for row_node in table_node.children() {
         let is_header_row = matches!(row_node.data.borrow().value, NodeValue::TableRow(true));
         if is_header_row {
@@ -1422,7 +1428,6 @@ fn collect_table_rows<'a>(
         }
 
         let mut row_cells = Vec::new();
-        let mut this_row_link_indices = Vec::new();
         for cell_node in row_node.children() {
             if !matches!(cell_node.data.borrow().value, NodeValue::TableCell) {
                 continue;
@@ -1432,21 +1437,55 @@ fn collect_table_rows<'a>(
             // Collect links from this cell; line will be fixed up later
             let link_start = link_refs.len();
             collect_inline_elements(cell_node, 0, images, link_refs);
-            for idx in link_start..link_refs.len() {
-                this_row_link_indices.push(idx);
-            }
-            row_cells.push(TableCellRender { text, spans });
+            row_cells.push(TableCellRender {
+                text,
+                spans,
+                links: link_start..link_refs.len(),
+            });
         }
         rows.push(row_cells);
-        row_links.push(this_row_link_indices);
     }
 
     CollectedTableRows {
         alignments,
         rows,
         has_header,
-        row_link_indices: row_links,
     }
+}
+
+fn table_width(widths: &[usize]) -> usize {
+    // Two padding cells per column and one separator between columns.
+    widths.iter().sum::<usize>() + 3 * widths.len() - 1
+}
+
+/// Keep each logical row together when the grid would clip its rightmost cells.
+fn render_stacked_table(
+    rows: &[Vec<TableCellRender>],
+    width: usize,
+    links: &mut Vec<LinkRef>,
+) -> Vec<RenderedLine> {
+    let mut output = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            output.push(RenderedLine::new("─".repeat(width), LineType::Table));
+        }
+        for cell in row {
+            let start = output.len();
+            for spans in wrap_spans(&cell.spans, width, "", "") {
+                output.push(RenderedLine::with_spans(
+                    spans_to_string(&spans),
+                    LineType::Table,
+                    spans,
+                ));
+            }
+            if !cell.links.is_empty() {
+                let extra =
+                    fixup_link_lines(&mut links[cell.links.clone()], &output[start..], start, 0);
+                links.extend(extra);
+            }
+        }
+    }
+    output
 }
 
 fn render_table_inner_divider(widths: &[usize]) -> String {
@@ -1467,12 +1506,9 @@ fn render_table_row(
 ) -> RenderedLine {
     let mut spans = Vec::new();
     for idx in 0..widths.len() {
-        let cell = cells.get(idx).cloned().unwrap_or(TableCellRender {
-            text: String::new(),
-            spans: Vec::new(),
-        });
-        let mut content_spans = truncate_spans_by_display_width(&cell.spans, widths[idx]);
-        let content_width = display_width(&spans_to_string(&content_spans));
+        // Both Markdown and CSV rows are padded to the full column count.
+        let mut content_spans = cells[idx].spans.clone();
+        let content_width = display_width(&cells[idx].text);
         let padding = widths[idx].saturating_sub(content_width);
 
         spans.push(InlineSpan::new(" ".to_string(), InlineStyle::default()));
@@ -1503,7 +1539,7 @@ fn render_table_row(
 
 /// Render CSV content as table lines, reusing the existing table rendering infrastructure.
 /// All rows are rendered; the TUI viewport handles paging/scrolling.
-fn render_csv_as_table(csv_content: &str) -> Vec<RenderedLine> {
+fn render_csv_as_table(csv_content: &str, width: usize) -> Vec<RenderedLine> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -1517,7 +1553,11 @@ fn render_csv_as_table(csv_content: &str) -> Vec<RenderedLine> {
             .map(|field| {
                 let text = field.trim().to_string();
                 let spans = vec![InlineSpan::new(text.clone(), InlineStyle::default())];
-                TableCellRender { text, spans }
+                TableCellRender {
+                    text,
+                    spans,
+                    links: 0..0,
+                }
             })
             .collect();
         if !cells.is_empty() {
@@ -1540,6 +1580,7 @@ fn render_csv_as_table(csv_content: &str) -> Vec<RenderedLine> {
             row.push(TableCellRender {
                 text: String::new(),
                 spans: Vec::new(),
+                links: 0..0,
             });
         }
     }
@@ -1550,6 +1591,10 @@ fn render_csv_as_table(csv_content: &str) -> Vec<RenderedLine> {
         for (idx, cell) in row.iter().enumerate() {
             col_widths[idx] = col_widths[idx].max(display_width(&cell.text));
         }
+    }
+
+    if table_width(&col_widths) > width {
+        return render_stacked_table(&rows, width, &mut Vec::new());
     }
 
     // All columns left-aligned (CSV has no alignment info)
@@ -1573,58 +1618,21 @@ fn display_width(text: &str) -> usize {
 }
 
 fn normalize_inline_whitespace(spans: &[InlineSpan]) -> Vec<InlineSpan> {
-    let text = spans_to_string(spans);
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return Vec::new();
-    }
-
     let mut result = Vec::new();
-    let mut first_word = true;
-    for token in split_tokens_preserve_whitespace(spans) {
-        let is_ws = token.text().chars().all(char::is_whitespace);
-        if is_ws {
+    let mut pending_space = None;
+    for token in spans.iter().flat_map(split_inline_tokens) {
+        if token.text().chars().all(char::is_whitespace) {
+            if !result.is_empty() {
+                pending_space = Some(token.style());
+            }
             continue;
         }
-        if !first_word {
-            result.push(InlineSpan::new(" ".to_string(), InlineStyle::default()));
+        if let Some(style) = pending_space.take() {
+            result.push(InlineSpan::new(" ".to_string(), style));
         }
         result.push(token);
-        first_word = false;
     }
     result
-}
-
-fn split_tokens_preserve_whitespace(spans: &[InlineSpan]) -> Vec<InlineSpan> {
-    let mut out = Vec::new();
-    for span in spans {
-        out.extend(split_inline_tokens(span));
-    }
-    out
-}
-
-fn truncate_spans_by_display_width(spans: &[InlineSpan], max_width: usize) -> Vec<InlineSpan> {
-    let mut out = Vec::new();
-    let mut used = 0usize;
-
-    for span in spans {
-        if used >= max_width {
-            break;
-        }
-        let mut taken = String::new();
-        for ch in span.text().chars() {
-            let w = ch.width().unwrap_or(0);
-            if used + w > max_width {
-                break;
-            }
-            taken.push(ch);
-            used += w;
-        }
-        if !taken.is_empty() {
-            out.push(InlineSpan::new(taken, span.style()));
-        }
-    }
-    out
 }
 
 fn render_superscript_text(text: &str) -> String {
@@ -1951,12 +1959,32 @@ fn wrap_spans(
             continue;
         }
 
-        current_len += token_len;
-        current.push(token);
-        has_word = token_is_ws || has_word;
-        if !token_is_ws {
-            has_word = true;
+        if !token_is_ws && current_len + token_len > width {
+            // A space-free run can exceed a whole line. Keep each grapheme
+            // intact, even when the viewport cannot fit a single wide glyph.
+            let mut start = 0;
+            for (offset, cluster) in token.text().grapheme_indices(true) {
+                let columns = display_width(cluster);
+                if current_len + columns > width && offset > start {
+                    current.push(InlineSpan::new(
+                        token.text()[start..offset].to_string(),
+                        token.style(),
+                    ));
+                    lines.push(std::mem::take(&mut current));
+                    start_new_line(prefix_next, &mut current, &mut current_len, &mut has_word);
+                    start = offset;
+                }
+                current_len += columns;
+            }
+            current.push(InlineSpan::new(
+                token.text()[start..].to_string(),
+                token.style(),
+            ));
+        } else {
+            current_len += token_len;
+            current.push(token);
         }
+        has_word = true;
     }
 
     if current.is_empty() && !prefix_first.is_empty() {
@@ -2096,9 +2124,8 @@ fn collect_paragraph_images_recursive<'a>(
 /// entries (one per extra line) are returned so that every line containing
 /// part of the link text is clickable.
 ///
-/// `prefix_len` is the byte length of the line prefix (e.g. blockquote
-/// marker, list indent) that should be stripped before cross-line
-/// concatenation.  All wrapped lines share the same prefix length.
+/// `prefix_len` is the byte length of the continuation prefix (e.g.
+/// blockquote marker or list indent) skipped when matching fragments.
 fn fixup_link_lines(
     links: &mut [LinkRef],
     wrapped_lines: &[RenderedLine],
@@ -2110,26 +2137,6 @@ fn fixup_link_lines(
     // match a distinct occurrence in the rendered output.
     let mut claimed: Vec<(usize, usize)> = Vec::new();
     let mut extra: Vec<LinkRef> = Vec::new();
-
-    // Pre-build concatenation for the cross-line search (second pass).
-    // Strip the line prefix and trailing whitespace so the text flows
-    // continuously, then join with a single space.
-    let (concat, line_ranges) = if wrapped_lines.len() >= 2 {
-        let mut c = String::new();
-        let mut lr = Vec::new();
-        for (i, line) in wrapped_lines.iter().enumerate() {
-            let start = c.len();
-            let stripped = line.content().get(prefix_len..).unwrap_or("").trim_end();
-            c.push_str(stripped);
-            lr.push((start, c.len()));
-            if i + 1 < wrapped_lines.len() {
-                c.push(' ');
-            }
-        }
-        (c, lr)
-    } else {
-        (String::new(), Vec::new())
-    };
 
     for link in links.iter_mut() {
         if link.text.is_empty() {
@@ -2159,42 +2166,65 @@ fn fixup_link_lines(
             continue;
         }
 
-        // Second pass: link text may span multiple wrapped lines.
-        if let Some(pos) = concat.find(&link.text) {
-            let end_pos = pos + link.text.len();
-            let mut first_set = false;
-            for (i, &(ls, le)) in line_ranges.iter().enumerate() {
-                // Compute overlap of link range [pos, end_pos) with line range [ls, le)
-                let overlap_start = pos.max(ls);
-                let overlap_end = end_pos.min(le);
-                if overlap_start >= overlap_end {
-                    continue;
-                }
-                // Extract portion from stripped content (prefix removed)
-                let stripped = wrapped_lines[i]
-                    .content()
-                    .get(prefix_len..)
-                    .unwrap_or("")
-                    .trim_end();
-                let portion = stripped
-                    .get(overlap_start - ls..overlap_end - ls)
-                    .unwrap_or("");
-                if first_set {
-                    extra.push(LinkRef {
-                        text: portion.to_string(),
-                        url: link.url.clone(),
-                        line: base_line + i,
-                    });
+        // A wrap can consume whitespace or split a continuous run. Match
+        // actual line fragments against the label without inventing spaces.
+        if let Some(parts) = wrapped_link_parts(&link.text, wrapped_lines, prefix_len, &claimed) {
+            for (index, (line, offset, text)) in parts.into_iter().enumerate() {
+                claimed.push((line, offset));
+                if index == 0 {
+                    link.line = base_line + line;
+                    text.clone_into(&mut link.text);
                 } else {
-                    link.line = base_line + i;
-                    link.text = portion.to_string();
-                    first_set = true;
+                    extra.push(LinkRef {
+                        text: text.to_string(),
+                        url: link.url.clone(),
+                        line: base_line + line,
+                    });
                 }
             }
         }
     }
 
     extra
+}
+
+fn wrapped_link_parts<'a>(
+    label: &str,
+    lines: &'a [RenderedLine],
+    prefix_len: usize,
+    claimed: &[(usize, usize)],
+) -> Option<Vec<(usize, usize, &'a str)>> {
+    let first = label.chars().next()?;
+    for (i, line) in lines.iter().enumerate() {
+        let content = line.content().trim_end();
+        for (offset, _) in content.match_indices(first) {
+            if claimed.contains(&(i, offset)) {
+                continue;
+            }
+            let start = &content[offset..];
+            let Some(mut rest) = label.strip_prefix(start) else {
+                continue;
+            };
+            let mut parts = vec![(i, offset, start)];
+            for (j, next) in lines.iter().enumerate().skip(i + 1) {
+                rest = rest.trim_start();
+                let fragment = next.content().get(prefix_len..)?.trim_end();
+                if fragment.is_empty() || rest.is_empty() {
+                    break;
+                }
+                if fragment.starts_with(rest) {
+                    parts.push((j, prefix_len, &fragment[..rest.len()]));
+                    return Some(parts);
+                }
+                let Some(tail) = rest.strip_prefix(fragment) else {
+                    break;
+                };
+                parts.push((j, prefix_len, fragment));
+                rest = tail;
+            }
+        }
+    }
+    None
 }
 
 fn collect_inline_elements<'a>(
@@ -2588,6 +2618,74 @@ mod tests {
             row.spans()
                 .is_some_and(|spans| spans.iter().any(|s| s.style().link))
         }));
+    }
+
+    #[test]
+    fn continuous_text_wraps_by_grapheme_with_styles_and_prefixes() {
+        let style = InlineStyle {
+            strong: true,
+            ..InlineStyle::default()
+        };
+        let text = "中文👩‍💻e\u{301}连续长句";
+        let wrapped = wrap_spans(&[InlineSpan::new(text.to_string(), style)], 7, "> ", "  ");
+        assert_eq!(
+            wrapped
+                .iter()
+                .map(|line| spans_to_string(line))
+                .collect::<Vec<_>>(),
+            ["> 中文", "  👩‍💻e\u{301}连", "  续长", "  句"]
+        );
+        for line in wrapped {
+            assert_eq!(line[1].style(), style);
+            assert!(display_width(&spans_to_string(&line)) <= 7);
+        }
+        let narrow = wrap_spans(&[InlineSpan::new("中文".into(), style)], 1, "", "");
+        assert_eq!(narrow.len(), 2);
+    }
+
+    #[test]
+    fn narrow_tables_keep_all_cells_and_wrapped_links() {
+        let md = "前言\n\n| 标题 | 状态 |\n|---|---|\n| **中文**连续 | [这是链接](https://example.org) |";
+        let doc = Document::parse_with_layout(md, 6).unwrap();
+        let rows: Vec<_> = doc
+            .visible_lines(0, 30)
+            .into_iter()
+            .filter(|line| *line.line_type() == LineType::Table)
+            .collect();
+        assert!(rows.iter().all(|line| display_width(line.content()) <= 6));
+        assert!(rows.iter().any(|line| {
+            line.spans()
+                .is_some_and(|spans| spans.iter().any(|s| s.style().strong))
+        }));
+        let text: String = rows.iter().map(|line| line.content()).collect();
+        assert_eq!(text, "标题状态──────中文连续这是链接");
+        assert_eq!(doc.links().len(), 2);
+        for link in doc.links() {
+            assert_eq!(doc.line_at(link.line).unwrap().content(), link.text);
+            assert_eq!(link.url, "https://example.org");
+        }
+    }
+
+    #[test]
+    fn narrow_csv_wraps_cjk_without_clipping_the_last_column() {
+        let doc = Document::parse_with_layout("```csv\n名字,状态\n中文长句,👩‍💻\n```", 5).unwrap();
+        let lines = doc.visible_lines(0, 30);
+        assert!(lines.iter().all(|line| display_width(line.content()) <= 5));
+        let text: String = lines.iter().map(|line| line.content()).collect();
+        assert_eq!(text, "名字状态─────中文长句👩‍💻");
+    }
+
+    #[test]
+    fn mixed_link_wraps_with_and_without_spaces() {
+        let doc =
+            Document::parse_with_layout("[中文连续长句 end](https://example.org)", 6).unwrap();
+        assert_eq!(doc.links().len(), 3);
+        for link in doc.links() {
+            assert_eq!(
+                doc.line_at(link.line).unwrap().content().trim_end(),
+                link.text
+            );
+        }
     }
 
     #[test]

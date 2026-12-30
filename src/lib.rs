@@ -40,6 +40,7 @@ pub mod app;
 pub mod config;
 pub mod document;
 pub mod editor;
+mod fonts;
 pub mod highlight;
 pub mod image;
 pub mod input;
@@ -51,6 +52,12 @@ pub mod svg;
 pub mod term_query;
 pub mod ui;
 pub mod watcher;
+
+/// Opt into the answer presentation used by the Rex adapter.
+pub fn reader_mode() -> bool {
+    static READER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READER.get_or_init(|| std::env::var_os("MARKLESS_READER").is_some_and(|v| v == "1"))
+}
 
 /// Re-export commonly used types
 pub mod prelude {

@@ -2,6 +2,34 @@
 
 Markless is a terminal markdown viewer and editor with image support. It is focused on fast navigation, clear rendering, and sensible defaults for long documents.
 
+## Rex reader
+
+This branch builds on upstream v0.9.29. Build with `cargo build --locked --release`.
+To try the reader in an existing terminal pane, run
+
+```sh
+MARKLESS_READER=1 MARKLESS_SOURCE_DIR="$PWD" \
+  target/release/markless --theme dark --watch --no-toc answer.md
+```
+
+The terminal controls the text face, point size and ANSI palette. For Alchemy,
+use JetBrainsMono Nerd Font Mono with PingFang SC as the fallback at 11 pt.
+The reader uses local fonts for diagram labels and Chinese equation annotations.
+Mathematical notation keeps Typst's math face. Graphics scale with terminal
+cells and shrink to fit narrow panes. A graphics-capable terminal gives the
+best results. Fenced HTML is shown as source.
+
+On macOS, the reader looks for the regular mono face in `~/Library/Fonts`
+and resolves PingFang SC with Homebrew's `fc-match` when available, with
+Hiragino Sans GB as fallback. To point to other local files, set
+`MARKLESS_MONO_FONT`, `MARKLESS_CJK_FONT` and, for a collection,
+`MARKLESS_CJK_INDEX` (zero-based). No system font is shipped in this fork.
+
+Press **m** to toggle terminal selection, **Esc** to return from a linked
+document and **?** for help. Relative links in the watched answer use
+`MARKLESS_SOURCE_DIR`. Replacing it with a new answer returns to the top.
+An unchanged refresh keeps the current scroll position.
+
 ## Screenshots
 
 ![Table of Contents sidebar](<images/table of contents.png>)

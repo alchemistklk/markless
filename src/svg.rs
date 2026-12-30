@@ -16,7 +16,25 @@ fn cached_fontdb() -> &'static Arc<fontdb::Database> {
     static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        // Insert the terminal faces first so fallback uses the same Chinese
+        // glyphs as the math renderer. Share the collection bytes with Typst.
+        if crate::reader_mode() {
+            for font in [crate::fonts::mono(), crate::fonts::cjk()]
+                .into_iter()
+                .flatten()
+            {
+                let ids =
+                    db.load_font_source(fontdb::Source::Binary(Arc::new(font.data().clone())));
+                for id in ids {
+                    if db.face(id).is_some_and(|face| face.index != font.index()) {
+                        db.remove_face(id);
+                    }
+                }
+            }
+        }
+        if db.len() < 2 {
+            db.load_system_fonts();
+        }
         Arc::new(db)
     })
 }
@@ -32,15 +50,30 @@ fn cached_fontdb() -> &'static Arc<fontdb::Database> {
 /// Returns an error if the SVG cannot be parsed or the resulting
 /// pixmap dimensions are zero.
 pub fn rasterize_svg(svg: &str, target_width_px: u32) -> Result<DynamicImage> {
+    rasterize_scaled(svg, target_width_px, None)
+}
+
+/// Cap the size of labels in a short diagram using the real terminal cell height.
+pub(crate) fn rasterize_scaled(
+    svg: &str,
+    target_width_px: u32,
+    scale_limit: Option<f64>,
+) -> Result<DynamicImage> {
     let opts = resvg::usvg::Options {
-        fontdb: Arc::clone(cached_fontdb()),
+        // Typst has already converted math glyphs into paths.
+        fontdb: if svg.contains("<text") {
+            Arc::clone(cached_fontdb())
+        } else {
+            Arc::default()
+        },
         ..Default::default()
     };
 
     let tree = resvg::usvg::Tree::from_str(svg, &opts)?;
     let size = tree.size();
 
-    let scale = f64::from(target_width_px) / f64::from(size.width());
+    let fit = f64::from(target_width_px) / f64::from(size.width());
+    let scale = scale_limit.map_or(fit, |limit| fit.min(limit));
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let width = (f64::from(size.width()) * scale).ceil() as u32;

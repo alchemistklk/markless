@@ -56,6 +56,8 @@ pub enum Message {
     // File watching
     /// Toggle file watching
     ToggleWatch,
+    /// Let the terminal select individual characters instead of whole lines.
+    ToggleMouse,
     /// Toggle help overlay
     ToggleHelp,
     /// Hide help overlay
@@ -84,6 +86,8 @@ pub enum Message {
     ClearSearch,
     /// Open visible-link picker (or follow directly when single link)
     OpenVisibleLinks,
+    /// Return to the previous local document
+    GoBack,
     /// Follow link on an exact rendered line, optionally at a specific column
     FollowLinkAtLine(usize, Option<usize>),
     /// Follow numbered link in the picker
@@ -303,6 +307,16 @@ pub fn update(mut model: Model, msg: Message) -> Model {
         }
 
         // File watching
+        Message::ToggleMouse => {
+            model.clear_selection();
+            model.mouse_enabled = !model.mouse_enabled;
+            let label = if model.mouse_enabled {
+                "Mouse navigation"
+            } else {
+                "Terminal selection"
+            };
+            model.show_toast(crate::app::ToastLevel::Info, label);
+        }
         Message::ToggleWatch => {
             model.watch_enabled = !model.watch_enabled;
         }
@@ -380,7 +394,8 @@ pub fn update(mut model: Model, msg: Message) -> Model {
             model.search_match_index = None;
             model.search_allow_short = false;
         }
-        Message::OpenVisibleLinks
+        Message::GoBack
+        | Message::OpenVisibleLinks
         | Message::FollowLinkAtLine(_, _)
         | Message::SelectVisibleLink(_) => {
             model.clear_selection();

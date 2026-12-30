@@ -231,11 +231,15 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
 
-    // Initialize logging
+    // Keep font fallback warnings off the interactive reader screen.
+    let level = if markless::reader_mode() {
+        tracing::Level::ERROR
+    } else {
+        tracing::Level::WARN
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::WARN.into()),
+            tracing_subscriber::EnvFilter::from_default_env().add_directive(level.into()),
         )
         .init();
 
@@ -252,7 +256,7 @@ fn main() -> Result<()> {
         save_config_flags(&global_path, &cli_flags)?;
     }
 
-    let file_flags = if cli.clear {
+    let file_flags = if cli.clear || markless::reader_mode() {
         ConfigFlags::default()
     } else {
         let global_flags = load_config_flags(&global_path)?;

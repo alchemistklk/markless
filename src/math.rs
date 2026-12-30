@@ -287,7 +287,7 @@ const TYPST_PREAMBLE: &str = "\
 #let Vmatrix(..args) = math.mat(delim: \"||\", ..args)\n\
 #let mitexarray(..args) = math.mat(..args)\n\
 // -- Alignment environments --\n\
-#let aligned(..args) = math.display(math.mat(delim: none, ..args))\n\
+#let aligned(..args) = math.display(..args)\n\
 #let alignedat(..args) = math.display(math.mat(delim: none, ..args))\n\
 #let rcases(..args) = math.cases(reverse: true, ..args)\n\
 // -- Delimiter sizing --\n\
@@ -297,7 +297,7 @@ const TYPST_PREAMBLE: &str = "\
 #let Bigg(it) = math.lr(size: 3em, it)\n\
 // -- Over/under braces and brackets --\n\
 #let mitexoverbrace(..args) = math.overbrace(..args)\n\
-#let mitexunderbrace(..args) = math.underbrace(..args)\n\
+#let mitexunderbrace(..args) = math.limits(math.underbrace(..args))\n\
 #let mitexoverbracket(..args) = math.overbracket(..args)\n\
 #let mitexunderbracket(..args) = math.underbracket(..args)\n\
 // -- Color --\n\
@@ -307,6 +307,8 @@ const TYPST_PREAMBLE: &str = "\
   if a.len() >= 2 { a.at(1) } else if a.len() >= 1 { a.at(0) }\n\
 }\n\
 // -- Operators --\n\
+#let boxed(it) = context box(stroke: 0.6pt + text.fill, inset: 6pt, $ display(it) $)\n\
+#let operatorname(it) = math.op(math.upright(it))\n\
 #let operatornamewithlimits(it) = math.op(it, limits: true)\n\
 #let atop(num, den) = math.frac(num, den)\n\
 // -- Document commands (no-ops in math-only context) --\n\
@@ -328,7 +330,9 @@ const TYPST_PREAMBLE: &str = "\
 /// background shows through.  Text color is white on dark terminals and
 /// black on light ones.
 fn typst_page_setup() -> String {
-    let text_color = if crate::highlight::is_light_background() {
+    let text_color = if crate::reader_mode() {
+        r#"rgb("d4d9e4")"#
+    } else if crate::highlight::is_light_background() {
         "black"
     } else {
         "white"
@@ -341,8 +345,15 @@ fn typst_page_setup() -> String {
 
 /// Inner SVG rendering (called inside `catch_unwind`).
 fn render_to_svg_inner(latex: &str) -> Result<String> {
-    // Convert LaTeX to Typst math syntax via mitex
-    let typst_math = mitex::convert_math(latex, None)
+    // MiTeX prints optional row skips as literal "[4pt]" text. Keep the
+    // row break and use Typst's own leading, preserving ordinary brackets.
+    static ROW_SKIP: OnceLock<regex::Regex> = OnceLock::new();
+    let rows = ROW_SKIP.get_or_init(|| {
+        regex::Regex::new(r"(\\\\)\[[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:pt|em|ex|mm|cm|in|bp)\]")
+            .unwrap()
+    });
+    let normalized = rows.replace_all(latex, "$1 ");
+    let typst_math = mitex::convert_math(&normalized, None)
         .map_err(|e| anyhow::anyhow!("mitex conversion failed: {e}"))?;
 
     // Wrap in a minimal Typst document that renders just the math.
@@ -401,12 +412,36 @@ fn cached_fonts() -> &'static CachedFonts {
     })
 }
 
+/// Append a single local face lazily. Never embed a system font in the binary.
+fn fonts_for(source: &str) -> &'static CachedFonts {
+    static CJK: OnceLock<Option<CachedFonts>> = OnceLock::new();
+    let base = cached_fonts();
+    if !source.chars().any(|c| {
+        matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' |
+                     '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{323af}')
+    }) {
+        return base;
+    }
+    CJK.get_or_init(|| {
+        let mut fonts = base.fonts.clone();
+        fonts.push(crate::fonts::cjk()?.clone());
+        let book = typst::text::FontBook::from_fonts(&fonts);
+        Some(CachedFonts {
+            book: typst::utils::LazyHash::new(book),
+            fonts,
+        })
+    })
+    .as_ref()
+    .unwrap_or(base)
+}
+
 /// Minimal Typst world implementation for math rendering.
 ///
 /// Fonts come from the bundled `typst-assets` set (New Computer Modern Math
 /// and others), cached in a process-wide `OnceLock`. Only the source text
 /// changes per compilation.
 struct MathWorld {
+    fonts: &'static CachedFonts,
     source: typst::syntax::Source,
     library: typst::utils::LazyHash<typst::Library>,
 }
@@ -416,6 +451,7 @@ impl MathWorld {
         use typst::LibraryExt;
 
         Self {
+            fonts: fonts_for(source_text),
             source: typst::syntax::Source::detached(source_text),
             library: typst::utils::LazyHash::new(typst::Library::default()),
         }
@@ -428,7 +464,7 @@ impl typst::World for MathWorld {
     }
 
     fn book(&self) -> &typst::utils::LazyHash<typst::text::FontBook> {
-        &cached_fonts().book
+        &self.fonts.book
     }
 
     fn main(&self) -> typst::syntax::FileId {
@@ -447,7 +483,7 @@ impl typst::World for MathWorld {
     }
 
     fn font(&self, index: usize) -> Option<typst::text::Font> {
-        cached_fonts().fonts.get(index).cloned()
+        self.fonts.fonts.get(index).cloned()
     }
 
     fn today(&self, _offset: Option<i64>) -> Option<typst::foundations::Datetime> {
@@ -458,6 +494,32 @@ impl typst::World for MathWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_math_renders() {
+        for latex in [
+            r"\boxed{T=\underbrace{n\alpha}_{固定延迟}+\underbrace{\frac{S}{B}}_{传输耗时}}",
+            r"\begin{aligned}p&=\operatorname{softmax}(x)\\[3pt]&\approx[0.8,\,0.2]\\[6pt]y&=pV\end{aligned}",
+            r"\begin{bmatrix}2&0\\0&2\end{bmatrix}",
+        ] {
+            let svg = render_to_svg(latex).unwrap();
+            assert!(svg.contains("<path"), "{latex}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn chinese_math_uses_local_glyphs() {
+        let fonts = fonts_for("固定延迟");
+        for c in "固定延迟传输耗时".chars() {
+            assert!(
+                fonts
+                    .fonts
+                    .iter()
+                    .any(|font| font.ttf().glyph_index(c).is_some())
+            );
+        }
+    }
 
     /// Extracts every custom function alias from the mitex DEFAULT_SPEC
     /// (filtering out Typst builtins and symbol paths) and verifies our

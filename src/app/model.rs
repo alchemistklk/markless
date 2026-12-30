@@ -73,6 +73,10 @@ pub struct Model {
     pub viewport: Viewport,
     /// Path to the source file
     pub file_path: PathBuf,
+    /// Local link origins, with scroll position and optional watched answer hash.
+    pub(super) link_history: Vec<(PathBuf, usize, Option<u64>)>,
+    pub(super) reader_root: Option<PathBuf>,
+    pub(super) source_dir: Option<PathBuf>,
     /// Base directory for resolving relative image paths
     pub base_dir: PathBuf,
     /// Whether TOC sidebar is visible
@@ -197,6 +201,9 @@ impl Model {
                 total_lines,
             ),
             file_path,
+            link_history: Vec::new(),
+            reader_root: None,
+            source_dir: None,
             base_dir: base_dir.clone(),
             toc_visible: false,
             toc_selected: None,
@@ -298,10 +305,41 @@ impl Model {
         }
 
         let font_size = picker.font_size();
+        let reader_graphics = crate::reader_mode() && !use_halfblocks;
+        // The Rex text em is about 3/4 of a cell. Typst subscripts use 70%
+        // of the math em. SVG converts Typst points to CSS pixels at 96 dpi.
+        let em = f64::from(font_size.1.max(1)) * 0.75;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         // target_width_cols is always positive and within u16 range (65% of a u16).
-        let target_width_cols = (f32::from(current_width) * 0.65) as u16;
+        let target_width_cols = if crate::reader_mode() {
+            current_width.saturating_sub(6).max(1)
+        } else {
+            (f32::from(current_width) * 0.65) as u16
+        };
         let target_width_px = u32::from(target_width_cols) * u32::from(font_size.0);
+
+        let diagram = |text: &str| {
+            if reader_graphics {
+                crate::svg::rasterize_scaled(
+                    &crate::mermaid::render_to_svg(text)?,
+                    target_width_px,
+                    Some(em / 14.0),
+                )
+            } else {
+                crate::mermaid::render_to_image(text, target_width_px)
+            }
+        };
+        let equation = |text: &str| {
+            if reader_graphics {
+                crate::svg::rasterize_scaled(
+                    &crate::math::render_to_svg(text)?,
+                    target_width_px,
+                    Some(em / (16.0 * (96.0 / 72.0) * 0.7)),
+                )
+            } else {
+                crate::math::render_to_image(text, target_width_px)
+            }
+        };
 
         // Load images within 2 viewport heights of current position
         let lookahead = self.viewport.height() as usize * 2;
@@ -347,6 +385,10 @@ impl Model {
             };
 
             if needs_protocol {
+                let vector = src.starts_with("math://") || src.starts_with("mermaid://");
+                if reader_graphics && width_changed && vector {
+                    self.original_images.remove(&src);
+                }
                 // Try to get original image from cache, or load/render
                 let original: Option<DynamicImage> =
                     if let Some(img) = self.original_images.get(&src) {
@@ -354,7 +396,7 @@ impl Model {
                     } else if src.starts_with("mermaid://") {
                         let mermaid_text = self.document.mermaid_sources().get(&src).cloned();
                         if let Some(mermaid_text) = mermaid_text {
-                            match crate::mermaid::render_to_image(&mermaid_text, target_width_px) {
+                            match diagram(&mermaid_text) {
                                 Ok(img) => {
                                     self.original_images.insert(src.clone(), img.clone());
                                     Some(img)
@@ -376,7 +418,7 @@ impl Model {
                     } else if src.starts_with("math://") {
                         let math_text = self.document.math_sources().get(&src).cloned();
                         if let Some(math_text) = math_text {
-                            match crate::math::render_to_image(&math_text, target_width_px) {
+                            match equation(&math_text) {
                                 Ok(img) => {
                                     self.original_images.insert(src.clone(), img.clone());
                                     Some(img)
@@ -406,7 +448,8 @@ impl Model {
                     // Scale to fit target width, preserving aspect ratio.
                     // For math images, don't upscale — they're already rendered
                     // at the right size for their content.
-                    let effective_width = if src.starts_with("math://") {
+                    let natural = src.starts_with("math://") || (reader_graphics && vector);
+                    let effective_width = if natural {
                         img.width().min(target_width_px)
                     } else {
                         target_width_px
@@ -434,7 +477,7 @@ impl Model {
                     // protocol doesn't stretch a small equation to fill the
                     // full viewport width.
                     #[allow(clippy::cast_possible_truncation)]
-                    let render_cols = if src.starts_with("math://") {
+                    let render_cols = if natural {
                         let cols = effective_width / u32::from(font_size.0);
                         (cols.max(1) as u16).min(target_width_cols)
                     } else {
@@ -816,6 +859,11 @@ impl Model {
         Some(hash_bytes(&bytes))
     }
 
+    pub(super) fn watched_answer_hash(&self) -> Option<u64> {
+        (self.watch_enabled && self.reader_root.as_ref() == Some(&self.file_path))
+            .then(|| hash_bytes(self.document.source().as_bytes()))
+    }
+
     pub(super) fn show_toast(&mut self, level: ToastLevel, message: impl Into<String>) {
         self.toast = Some(Toast {
             level,
@@ -1060,6 +1108,9 @@ impl Default for Model {
             document: Document::empty(),
             viewport: Viewport::new(80, 24, 0),
             file_path: PathBuf::new(),
+            link_history: Vec::new(),
+            reader_root: None,
+            source_dir: None,
             base_dir: PathBuf::from("."),
             toc_visible: false,
             toc_selected: None,
