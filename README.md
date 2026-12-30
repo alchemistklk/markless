@@ -1,24 +1,43 @@
-# Markless
+# Markless · Rex reader
 
-Markless is a terminal markdown viewer and editor with image support. It is focused on fast navigation, clear rendering, and sensible defaults for long documents.
+This fork of [Markless v0.9.29](https://github.com/jvanderberg/markless/tree/v0.9.29)
+adds a reading mode for narrow terminal panes. Markdown, Chinese text,
+tables, LaTeX and Mermaid share the terminal grid. Search for a diagram
+label with **/**, select an equation or resize the pane to reflow the page.
 
-## Rex reader
+## Try the reader
 
-This branch builds on upstream v0.9.29. Build with `cargo build --locked --release`.
-To try the reader in an existing terminal pane, run
+With Rust and Cargo installed, run these commands in a terminal. The
+repository pins the toolchain in [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
-MARKLESS_READER=1 MARKLESS_SOURCE_DIR="$PWD" \
-  target/release/markless --theme dark --watch --no-toc answer.md
+git clone https://github.com/alchemistklk/markless.git
+cd markless
+cargo build --locked --release
+MARKLESS_READER=1 target/release/markless --theme dark --no-toc --watch examples/16-reader.md
 ```
 
-The terminal controls the text face, point size and ANSI palette. For Alchemy,
-use JetBrainsMono Nerd Font Mono with PingFang SC as the fallback at 11 pt.
-The reader uses local fonts for diagram labels and Chinese equation annotations.
-Mathematical notation keeps Typst's math face. Graphics scale with terminal
-cells and shrink to fit narrow panes. A graphics-capable terminal gives the
-best results.
+The [sample article](examples/16-reader.md) combines a routing decision,
+a diagram, a table and an equation. Replace the path with your own Markdown
+file. The reader runs in an existing pane without a Rex or Codex installation.
+Omit `MARKLESS_READER=1` to use the standard viewer.
 
+### Text layout
+
+- Display math supports fractions, scripts, matrices, labeled braces and
+  simple aligned equations. Inline math stays in the paragraph.
+- Mermaid flowcharts, sequence, state, class, ER and pie diagrams use text.
+  Simple trees can switch to indentation when the pane narrows.
+- Unsupported or oversized blocks can fall back to wrapped source.
+  Equations and diagrams require no terminal graphics protocol.
+
+The terminal controls fonts and colors. Use a monospace font with a CJK
+fallback for Chinese labels. Headings use ANSI slot 4 and links use slot 12.
+On macOS, one example is JetBrainsMono Nerd Font Mono with PingFang SC at 11 pt.
+
+### Images and static HTML
+
+Ordinary images and static HTML use a separate graphics path.
 In reader mode, fenced HTML, standalone HTML pages and linked local HTML
 files render as static graphics. Press **v** to toggle selectable source.
 A short-lived invocation of this same binary handles layout with Blitz and
@@ -28,18 +47,21 @@ Scripts, network requests, external stylesheets and media playback are
 disabled. Unsupported layouts and oversized pages can fall back to source.
 The reader limits each HTML render to 512 KiB of input and 8 million pixels.
 
-On macOS, the reader looks for the regular mono face in `~/Library/Fonts`
+For HTML on macOS, the reader looks for the regular mono face in `~/Library/Fonts`
 and resolves PingFang SC with Homebrew's `fc-match` when available, with
 Hiragino Sans GB as fallback. To point to other local files, set
 `MARKLESS_MONO_FONT`, `MARKLESS_CJK_FONT` and, for a collection,
 `MARKLESS_CJK_INDEX` (zero-based). No system font is shipped in this fork.
 
+### Navigation
+
 Press **m** to toggle terminal selection, **Esc** to return from a linked
-document and **?** for help. Relative links in the watched answer use
-`MARKLESS_SOURCE_DIR`. Replacing it with a new answer returns to the top.
+document and **?** for help. For a generated Markdown file in a cache, set
+`MARKLESS_SOURCE_DIR` to the original directory to resolve relative links.
+Replacing the watched file with new content returns to the top.
 An unchanged refresh keeps the current scroll position.
 
-## Screenshots
+## Standard viewer screenshots
 
 ![Table of Contents sidebar](<images/table of contents.png>)
 ![Directory browse mode](<images/browser.png>)
@@ -48,7 +70,7 @@ An unchanged refresh keeps the current scroll position.
 ![Table Support](images/tables.png)
 ![Editor mode](images/editmode.png)
 
-## Features
+## Standard viewer features
 
 - Markdown rendering with headings, lists, tables, block quotes, code blocks, footnotes, task lists, and description lists
 - Syntax-highlighted code blocks with lazy highlighting for performance
@@ -72,13 +94,18 @@ An unchanged refresh keeps the current scroll position.
 
 ## Installation
 
-### Development (from source)
+### Install this fork from a local checkout
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 ```
 
-### Production (from crates.io)
+Run `MARKLESS_READER=1 markless path/to/file.md` to enable the reader.
+
+### Upstream package
+
+The following command installs the upstream package from crates.io.
+Use the source build above for the reader features in this fork.
 
 ```bash
 cargo install markless
