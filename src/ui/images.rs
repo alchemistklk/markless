@@ -88,7 +88,7 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
                     for col in 0..doc_area.width {
                         frame_buf[(doc_area.x + col, dst_row)]
                             .set_symbol(" ")
-                            .set_skip(false);
+                            .set_diff_option(ratatui::buffer::CellDiffOption::None);
                     }
                 }
             }
@@ -110,7 +110,7 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
                             .set_symbol(" ")
                             .set_bg(Color::DarkGray)
                             .set_fg(Color::DarkGray)
-                            .set_skip(false);
+                            .set_diff_option(ratatui::buffer::CellDiffOption::None);
                     }
                 }
                 crate::perf::log_event(
@@ -194,6 +194,14 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
                     let src_cell = &temp_buf[(col, src_row)];
                     let dst_cell = &mut frame_buf[(doc_area.x + x_offset + col, dst_row)];
                     *dst_cell = src_cell.clone();
+                    // Kitty encodes an entire row (and possibly the transfer) in
+                    // one cell. Counting the escape bytes as columns skips later prose.
+                    if col == 0 && src_cell.symbol().contains('\x1b') {
+                        dst_cell.set_diff_option(ratatui::buffer::CellDiffOption::ForcedWidth(
+                            std::num::NonZeroU16::new(visible_cols)
+                                .unwrap_or(std::num::NonZeroU16::MIN),
+                        ));
+                    }
                 }
             }
         }

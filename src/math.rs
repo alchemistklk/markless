@@ -170,7 +170,7 @@ fn replace_frac(text: &str, pos: usize) -> Option<String> {
 /// Extract content inside balanced braces.
 /// Input should be the text AFTER the opening `{`.
 /// Returns `(content, rest_after_closing_brace)`.
-fn extract_braced_content(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn extract_braced_content(text: &str) -> Option<(&str, &str)> {
     let mut depth = 1u32;
     for (i, ch) in text.char_indices() {
         match ch {

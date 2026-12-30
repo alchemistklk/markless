@@ -489,6 +489,7 @@ pub struct InlineStyle {
     pub strikethrough: bool,
     pub link: bool,
     pub math: bool,
+    pub line_art: bool,
     pub fg: Option<InlineColor>,
     pub bg: Option<InlineColor>,
 }

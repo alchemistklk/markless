@@ -285,7 +285,7 @@ fn parse_with_all_options_internal<S: BuildHasher>(
         code_block_max_width,
         mermaid_as_images: opts.mermaid_as_images,
         failed_mermaid_srcs: opts.failed_mermaid_srcs,
-        math_as_images: opts.math_as_images,
+        math_as_images: opts.math_as_images && !crate::reader_mode(),
         failed_math_srcs: opts.failed_math_srcs,
         no_inline_math: opts.no_inline_math,
     };
@@ -362,13 +362,12 @@ fn html_block<S: BuildHasher>(ctx: &mut ParseContext<'_, S>, source: &str) -> bo
     if !ctx.html_as_images || ctx.failed_mermaid_srcs.contains(source) {
         return false;
     }
-    let hint = if crate::html::requires_runtime(source) {
-        "HTML · 静态预览，不运行脚本或视频 · v 源码"
-    } else {
-        "HTML · v 源码"
-    };
-    ctx.lines
-        .push(RenderedLine::new(hint.to_owned(), LineType::Image));
+    if crate::html::requires_runtime(source) {
+        ctx.lines.push(RenderedLine::new(
+            "静态预览，不运行脚本或视频 · v 源码".to_owned(),
+            LineType::Image,
+        ));
+    }
     let start = ctx.lines.len();
     let height = ctx.image_heights.get(&key).copied().unwrap_or(1).max(1);
     ctx.lines
@@ -422,6 +421,12 @@ fn process_node<'a, S: BuildHasher>(
         }
 
         NodeValue::Paragraph => {
+            if crate::reader_mode() && has_display_math(node) {
+                emit_paragraph_with_math_blocks(node, ctx, "", "");
+                ctx.lines
+                    .push(RenderedLine::new(String::new(), LineType::Empty));
+                return;
+            }
             // Check if paragraph ends with display math ($$...$$).
             // This handles both standalone display math and paragraphs where
             // text precedes the $$ block (e.g. after a hard line break `\`).
@@ -440,17 +445,7 @@ fn process_node<'a, S: BuildHasher>(
                     }
                 }
 
-                let source_failed = ctx.failed_math_srcs.contains(&literal);
-                if ctx.math_as_images && !source_failed {
-                    emit_math_image_placeholder(&literal, ctx);
-                } else {
-                    emit_math_text_block(&literal, ctx);
-                }
-                // Store in math_sources even for text fallback
-                if !ctx.math_sources.values().any(|v| v == literal.trim_end()) {
-                    let key = format!("math://{}", ctx.math_sources.len());
-                    ctx.math_sources.insert(key, literal.trim_end().to_string());
-                }
+                emit_display_math(&literal, ctx);
                 ctx.lines
                     .push(RenderedLine::new(String::new(), LineType::Empty));
                 return;
@@ -463,7 +458,7 @@ fn process_node<'a, S: BuildHasher>(
                 // When no_inline_math is enabled, split paragraph at
                 // inline math boundaries so each $...$ gets its own image.
                 if ctx.no_inline_math && ctx.math_as_images && has_inline_math(node) {
-                    emit_paragraph_with_no_inline_math(node, ctx, "", "");
+                    emit_paragraph_with_math_blocks(node, ctx, "", "");
                 } else {
                     // Regular paragraph text with inline styling and wrapping
                     let spans = collect_inline_spans(node);
@@ -542,6 +537,18 @@ fn process_node<'a, S: BuildHasher>(
                 return;
             }
 
+            if crate::reader_mode()
+                && language.is_some_and(|lang| {
+                    lang.eq_ignore_ascii_case("mermaid") || lang.eq_ignore_ascii_case("mmd")
+                })
+            {
+                ctx.lines
+                    .extend(crate::native::diagram(&literal, ctx.wrap_width));
+                ctx.lines
+                    .push(RenderedLine::new(String::new(), LineType::Empty));
+                return;
+            }
+
             // Store mermaid diagram sources for optional image rendering.
             if language == Some("mermaid") {
                 let trimmed_source = literal.trim_end().to_string();
@@ -592,18 +599,7 @@ fn process_node<'a, S: BuildHasher>(
 
             // Render ```math code blocks as math (image or text)
             if matches!(language, Some("math" | "latex" | "tex")) {
-                let trimmed_source = literal.trim_end().to_string();
-                let source_failed = ctx.failed_math_srcs.contains(&trimmed_source);
-                if ctx.math_as_images && !source_failed {
-                    emit_math_image_placeholder(&trimmed_source, ctx);
-                } else {
-                    emit_math_text_block(&trimmed_source, ctx);
-                }
-                // Store in math_sources even for text fallback
-                if !ctx.math_sources.values().any(|v| v == &trimmed_source) {
-                    let key = format!("math://{}", ctx.math_sources.len());
-                    ctx.math_sources.insert(key, trimmed_source);
-                }
+                emit_display_math(literal.trim_end(), ctx);
                 ctx.lines
                     .push(RenderedLine::new(String::new(), LineType::Empty));
                 return;
@@ -706,7 +702,9 @@ fn process_node<'a, S: BuildHasher>(
                 match &child.data.borrow().value {
                     NodeValue::Paragraph | NodeValue::TaskItem(_) => {
                         // Check for display math ($$...$$) inside list paragraphs
-                        if let Some(literal) = extract_display_math_literal(child) {
+                        if !crate::reader_mode()
+                            && let Some(literal) = extract_display_math_literal(child)
+                        {
                             // Render any text before the math as a list item line
                             if let Some(spans) = collect_spans_before_display_math(child) {
                                 let prefix = if rendered_any {
@@ -725,17 +723,7 @@ fn process_node<'a, S: BuildHasher>(
                                     ));
                                 }
                             }
-                            // Emit the display math block
-                            let source_failed = ctx.failed_math_srcs.contains(&literal);
-                            if ctx.math_as_images && !source_failed {
-                                emit_math_image_placeholder(&literal, ctx);
-                            } else {
-                                emit_math_text_block(&literal, ctx);
-                            }
-                            if !ctx.math_sources.values().any(|v| v == literal.trim_end()) {
-                                let key = format!("math://{}", ctx.math_sources.len());
-                                ctx.math_sources.insert(key, literal.trim_end().to_string());
-                            }
+                            emit_display_math(&literal, ctx);
                             ctx.lines
                                 .push(RenderedLine::new(String::new(), LineType::Empty));
                             rendered_any = true;
@@ -752,8 +740,10 @@ fn process_node<'a, S: BuildHasher>(
                         } else {
                             &prefix_first
                         };
-                        if ctx.no_inline_math && ctx.math_as_images && has_inline_math(child) {
-                            emit_paragraph_with_no_inline_math(child, ctx, prefix, &prefix_next);
+                        if (ctx.no_inline_math && ctx.math_as_images && has_inline_math(child))
+                            || (crate::reader_mode() && has_display_math(child))
+                        {
+                            emit_paragraph_with_math_blocks(child, ctx, prefix, &prefix_next);
                         } else {
                             let spans = collect_inline_spans(child);
                             let link_start = ctx.link_refs.len();
@@ -1105,6 +1095,23 @@ fn strip_front_matter_delimiters(literal: &str) -> &str {
     body.trim_end_matches(['\n', '\r'])
 }
 
+fn emit_display_math<S: BuildHasher>(literal: &str, ctx: &mut ParseContext<'_, S>) {
+    if crate::reader_mode() {
+        ctx.lines
+            .extend(crate::native::equation(literal, ctx.wrap_width));
+        return;
+    }
+    if ctx.math_as_images && !ctx.failed_math_srcs.contains(literal) {
+        emit_math_image_placeholder(literal, ctx);
+    } else {
+        emit_math_text_block(literal, ctx);
+    }
+    if !ctx.math_sources.values().any(|v| v == literal.trim_end()) {
+        let key = format!("math://{}", ctx.math_sources.len());
+        ctx.math_sources.insert(key, literal.trim_end().to_string());
+    }
+}
+
 /// Emit a display math block as a framed text block with Unicode approximation.
 fn emit_math_text_block<S: BuildHasher>(literal: &str, ctx: &mut ParseContext<'_, S>) {
     let unicode = crate::math::latex_to_unicode(literal);
@@ -1187,9 +1194,13 @@ fn has_inline_math<'a>(node: &'a AstNode<'a>) -> bool {
     false
 }
 
-/// Emit a paragraph, splitting at inline math boundaries so each `$...$`
-/// becomes its own image placeholder line.
-fn emit_paragraph_with_no_inline_math<'a, S: BuildHasher>(
+fn has_display_math<'a>(node: &'a AstNode<'a>) -> bool {
+    node.children()
+        .any(|child| matches!(&child.data.borrow().value, NodeValue::Math(m) if m.display_math))
+}
+
+/// Split at display math in reader mode or at inline image boundaries in classic mode.
+fn emit_paragraph_with_math_blocks<'a, S: BuildHasher>(
     node: &'a AstNode<'a>,
     ctx: &mut ParseContext<'_, S>,
     prefix_first: &str,
@@ -1216,7 +1227,7 @@ fn emit_paragraph_with_no_inline_math<'a, S: BuildHasher>(
     for child in node.children() {
         let data = child.data.borrow();
         let math_literal = match &data.value {
-            NodeValue::Math(m) if !m.display_math => Some(m.literal.clone()),
+            NodeValue::Math(m) if m.display_math == crate::reader_mode() => Some(m.literal.clone()),
             _ => None,
         };
         drop(data);
@@ -1234,6 +1245,18 @@ fn emit_paragraph_with_no_inline_math<'a, S: BuildHasher>(
             pending_spans.clear();
             is_first_chunk = false;
 
+            if crate::reader_mode() {
+                if ctx.lines.len() > base_line {
+                    ctx.lines
+                        .push(RenderedLine::new(String::new(), LineType::Empty));
+                }
+                emit_display_math(&literal, ctx);
+                if child.next_sibling().is_some() {
+                    ctx.lines
+                        .push(RenderedLine::new(String::new(), LineType::Empty));
+                }
+                continue;
+            }
             // Emit this inline math as an image placeholder
             if ctx.failed_math_srcs.contains(&literal) {
                 // Fallback: render as inline Unicode text
@@ -1294,6 +1317,9 @@ fn flush_inline_spans<S: BuildHasher>(
         .iter()
         .rposition(|s| !s.text().trim().is_empty())
         .map_or(0, |i| i + 1);
+    if start >= end {
+        return;
+    }
     let trimmed = &spans[start..end];
     if trimmed.is_empty() {
         return;
@@ -1983,7 +2009,40 @@ fn wrap_spans(
 ) -> Vec<Vec<InlineSpan>> {
     let mut tokens: Vec<InlineSpan> = Vec::new();
     for span in spans {
-        tokens.extend(split_inline_tokens(span));
+        if crate::reader_mode() && span.style().math {
+            tokens.push(span.clone());
+        } else if crate::reader_mode()
+            && !span.style().code
+            && !span.style().link
+            && !span.text().is_ascii()
+        {
+            // Follow Unicode line-break opportunities between CJK characters.
+            // Keep a number and the following unit together across a space.
+            let text = span.text();
+            let mut start = 0;
+            for end in icu_segmenter::LineSegmenter::new_dictionary()
+                .segment_str(text)
+                .skip(1)
+            {
+                let part = &text[start..end];
+                if part.ends_with(' ')
+                    && part.trim_end().ends_with(|c: char| c.is_ascii_digit())
+                    && text[end..].starts_with(|c: char| c.is_ascii_alphabetic() || c == 'μ')
+                {
+                    continue;
+                }
+                let word = part.trim_end();
+                if !word.is_empty() {
+                    tokens.push(InlineSpan::new(word.to_owned(), span.style()));
+                }
+                if word.len() != part.len() {
+                    tokens.push(InlineSpan::new(part[word.len()..].to_owned(), span.style()));
+                }
+                start = end;
+            }
+        } else {
+            tokens.extend(split_inline_tokens(span));
+        }
     }
 
     let mut lines: Vec<Vec<InlineSpan>> = Vec::new();

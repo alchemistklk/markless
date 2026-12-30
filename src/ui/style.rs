@@ -161,7 +161,9 @@ fn inline_style(base: Style, inline: InlineStyle, reader: bool) -> Style {
             style = style.add_modifier(Modifier::UNDERLINED);
         }
         if inline.fg.is_none() {
-            if inline.code || inline.math {
+            if inline.line_art {
+                style = style.fg(Color::DarkGray);
+            } else if inline.code || inline.math {
                 style = style.fg(Color::Green);
             } else if inline.link {
                 style = style.fg(Color::Blue);

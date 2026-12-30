@@ -49,6 +49,7 @@ pub mod image;
 pub mod input;
 pub mod math;
 pub mod mermaid;
+mod native;
 pub mod perf;
 pub mod search;
 pub mod svg;
