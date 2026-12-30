@@ -29,6 +29,15 @@ image = "0.25"
 mermaid-rs-renderer = { version = "0.2", default-features = false }
 resvg = "0.44"
 
+# Offline HTML layout and CPU painting. No webview, network provider or script runtime.
+blitz-dom = { version = "0.2.4", default-features = false, features = ["system_fonts", "svg"] }
+blitz-html = { version = "0.2", default-features = false }
+blitz-paint = { version = "0.2", default-features = false, features = ["svg"] }
+blitz-traits = "0.2"
+parley = "0.6"
+anyrender = "0.6"
+anyrender_vello_cpu = "0.7"
+
 # Math rendering (LaTeX → Unicode / SVG → raster)
 unicodeit = "0.2"
 mitex = "0.2"

@@ -154,6 +154,7 @@ pub fn render_help_overlay(model: &Model, frame: &mut Frame, area: Rect) {
     if crate::reader_mode() {
         all_lines.push(Line::raw(""));
         all_lines.push(Line::styled("Reader", section_style));
+        all_lines.push(Line::raw("  v                   Toggle HTML source"));
         all_lines.push(Line::raw("  m                   Toggle terminal selection"));
         all_lines.push(Line::raw("  Esc                 Return to previous file"));
     }

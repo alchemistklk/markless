@@ -17,7 +17,16 @@ use JetBrainsMono Nerd Font Mono with PingFang SC as the fallback at 11 pt.
 The reader uses local fonts for diagram labels and Chinese equation annotations.
 Mathematical notation keeps Typst's math face. Graphics scale with terminal
 cells and shrink to fit narrow panes. A graphics-capable terminal gives the
-best results. Fenced HTML is shown as source.
+best results.
+
+In reader mode, fenced HTML, standalone HTML pages and linked local HTML
+files render as static graphics. Press **v** to toggle selectable source.
+A short-lived invocation of this same binary handles layout with Blitz and
+CPU painting with Vello. No webview or background service is needed.
+Inline CSS, SVG and embedded base64 PNG/JPEG/WebP images are supported.
+Scripts, network requests, external stylesheets and media playback are
+disabled. Unsupported layouts and oversized pages can fall back to source.
+The reader limits each HTML render to 512 KiB of input and 8 million pixels.
 
 On macOS, the reader looks for the regular mono face in `~/Library/Fonts`
 and resolves PingFang SC with Homebrew's `fc-match` when available, with

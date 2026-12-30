@@ -18,6 +18,8 @@ pub struct ParsedDocument {
     pub footnotes: HashMap<String, usize>,
     /// Code blocks for lazy syntax highlighting
     pub code_blocks: Vec<CodeBlockRef>,
+    /// HTML fragments keyed by synthetic image src.
+    pub html_sources: HashMap<String, String>,
     /// Mermaid diagram sources keyed by synthetic image src
     pub mermaid_sources: HashMap<String, String>,
     /// Math sources keyed by synthetic image src (e.g. `math://0`)
@@ -52,6 +54,8 @@ pub struct Document {
     footnotes: HashMap<String, usize>,
     /// Code blocks for lazy syntax highlighting
     code_blocks: Vec<CodeBlockRef>,
+    /// HTML fragments keyed by synthetic image src.
+    html_sources: HashMap<String, String>,
     /// Mermaid diagram sources keyed by synthetic image src (e.g. `mermaid://0`)
     mermaid_sources: HashMap<String, String>,
     /// Math sources keyed by synthetic image src (e.g. `math://0`)
@@ -71,6 +75,7 @@ impl Document {
             links: Vec::new(),
             footnotes: HashMap::new(),
             code_blocks: Vec::new(),
+            html_sources: HashMap::new(),
             mermaid_sources: HashMap::new(),
             math_sources: HashMap::new(),
             hex_data: None,
@@ -94,6 +99,7 @@ impl Document {
             links: Vec::new(),
             footnotes: HashMap::new(),
             code_blocks: Vec::new(),
+            html_sources: HashMap::new(),
             mermaid_sources: HashMap::new(),
             math_sources: HashMap::new(),
             hex_data: None,
@@ -110,6 +116,7 @@ impl Document {
             links: result.links,
             footnotes: result.footnotes,
             code_blocks: result.code_blocks,
+            html_sources: result.html_sources,
             mermaid_sources: result.mermaid_sources,
             math_sources: result.math_sources,
             hex_data: None,
@@ -153,6 +160,7 @@ impl Document {
             links: Vec::new(),
             footnotes: HashMap::new(),
             code_blocks: Vec::new(),
+            html_sources: HashMap::new(),
             mermaid_sources: HashMap::new(),
             math_sources: HashMap::new(),
             hex_data: Some(HexData {
@@ -193,6 +201,11 @@ impl Document {
     /// Get mermaid diagram sources keyed by synthetic image src.
     pub const fn mermaid_sources(&self) -> &HashMap<String, String> {
         &self.mermaid_sources
+    }
+
+    /// Static HTML fragments keyed by their position in this document.
+    pub const fn html_sources(&self) -> &HashMap<String, String> {
+        &self.html_sources
     }
 
     /// Get math sources keyed by synthetic image src (e.g. `math://0`).

@@ -75,6 +75,7 @@ pub struct Model {
     pub file_path: PathBuf,
     /// Local link origins, with scroll position and optional watched answer hash.
     pub(super) link_history: Vec<(PathBuf, usize, Option<u64>)>,
+    pub(super) html_source: bool,
     pub(super) reader_root: Option<PathBuf>,
     pub(super) source_dir: Option<PathBuf>,
     /// Base directory for resolving relative image paths
@@ -202,6 +203,7 @@ impl Model {
             ),
             file_path,
             link_history: Vec::new(),
+            html_source: false,
             reader_root: None,
             source_dir: None,
             base_dir: base_dir.clone(),
@@ -385,7 +387,8 @@ impl Model {
             };
 
             if needs_protocol {
-                let vector = src.starts_with("math://") || src.starts_with("mermaid://");
+                let html = src.starts_with("html://");
+                let vector = html || src.starts_with("math://") || src.starts_with("mermaid://");
                 if reader_graphics && width_changed && vector {
                     self.original_images.remove(&src);
                 }
@@ -393,20 +396,29 @@ impl Model {
                 let original: Option<DynamicImage> =
                     if let Some(img) = self.original_images.get(&src) {
                         Some(img.clone())
-                    } else if src.starts_with("mermaid://") {
-                        let mermaid_text = self.document.mermaid_sources().get(&src).cloned();
-                        if let Some(mermaid_text) = mermaid_text {
-                            match diagram(&mermaid_text) {
+                    } else if html || src.starts_with("mermaid://") {
+                        let sources = if html {
+                            self.document.html_sources()
+                        } else {
+                            self.document.mermaid_sources()
+                        };
+                        if let Some(text) = sources.get(&src) {
+                            let result = if html {
+                                crate::html::render(text, target_width_px, font_size.1)
+                            } else {
+                                diagram(text)
+                            };
+                            match result {
                                 Ok(img) => {
                                     self.original_images.insert(src.clone(), img.clone());
                                     Some(img)
                                 }
                                 Err(e) => {
                                     crate::perf::log_event(
-                                        "mermaid.render.error",
+                                        "diagram.render.error",
                                         format!("src={src} err={e}"),
                                     );
-                                    if self.failed_mermaid_srcs.insert(mermaid_text) {
+                                    if self.failed_mermaid_srcs.insert(text.clone()) {
                                         mermaid_failed = true;
                                     }
                                     None
@@ -497,7 +509,10 @@ impl Model {
         }
 
         if mermaid_failed {
-            self.show_toast(ToastLevel::Warning, "Mermaid render failed, showing source");
+            self.show_toast(
+                ToastLevel::Warning,
+                "Diagram or HTML render failed, showing source",
+            );
         }
         if math_failed {
             self.show_toast(ToastLevel::Warning, "Math render failed, showing text");
@@ -679,6 +694,7 @@ impl Model {
             max_width,
             &self.image_layout_heights,
             &crate::document::DiagramRenderOpts {
+                html_as_images: mermaid && crate::reader_mode() && !self.html_source,
                 mermaid_as_images: mermaid,
                 failed_mermaid_srcs: &self.failed_mermaid_srcs,
                 math_as_images: math,
@@ -773,6 +789,9 @@ impl Model {
                 max_width,
                 &self.image_layout_heights,
                 &crate::document::DiagramRenderOpts {
+                    html_as_images: self.has_real_image_protocol()
+                        && crate::reader_mode()
+                        && !self.html_source,
                     mermaid_as_images: self.should_render_mermaid_as_images(),
                     failed_mermaid_srcs: &self.failed_mermaid_srcs,
                     math_as_images: self.should_render_math_as_images(),
@@ -919,6 +938,7 @@ impl Model {
         } else {
             None
         };
+        let old_html = self.document.html_sources().clone();
         let old_mermaid_sources = self.document.mermaid_sources().clone();
         let old_math_sources = self.document.math_sources().clone();
         let raw_bytes = std::fs::read(&self.file_path)?;
@@ -927,6 +947,8 @@ impl Model {
         self.document = document;
 
         // Invalidate cached mermaid/math images whose source text changed.
+        let new_html = self.document.html_sources().clone();
+        self.invalidate_changed_mermaid_caches(&old_html, &new_html);
         let new_mermaid_sources = self.document.mermaid_sources().clone();
         self.invalidate_changed_mermaid_caches(&old_mermaid_sources, &new_mermaid_sources);
         let new_math_sources = self.document.math_sources().clone();
@@ -1109,6 +1131,7 @@ impl Default for Model {
             viewport: Viewport::new(80, 24, 0),
             file_path: PathBuf::new(),
             link_history: Vec::new(),
+            html_source: false,
             reader_root: None,
             source_dir: None,
             base_dir: PathBuf::from("."),

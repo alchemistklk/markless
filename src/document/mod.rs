@@ -29,6 +29,14 @@ pub fn prepare_content(file_path: &std::path::Path, content: String) -> String {
     if is_image_file(file_path) {
         return image_markdown(file_path);
     }
+    if crate::reader_mode()
+        && file_path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+    {
+        return crate::html::fence(&content);
+    }
     if is_csv_file(file_path) {
         return format!("```csv\n{content}\n```");
     }

@@ -16,6 +16,8 @@ use super::types::{
 
 /// Options controlling how diagrams and math expressions are rendered.
 pub struct DiagramRenderOpts<'a> {
+    /// Show static HTML in graphics-capable reader panes.
+    pub html_as_images: bool,
     /// Render mermaid code blocks as image placeholders.
     pub mermaid_as_images: bool,
     /// Mermaid sources that failed to render (fall back to code blocks).
@@ -31,6 +33,7 @@ pub struct DiagramRenderOpts<'a> {
 impl Default for DiagramRenderOpts<'_> {
     fn default() -> Self {
         Self {
+            html_as_images: false,
             mermaid_as_images: false,
             failed_mermaid_srcs: &EMPTY_HASH_SET,
             math_as_images: false,
@@ -255,7 +258,14 @@ fn parse_with_all_options_internal<S: BuildHasher>(
 ) -> Document {
     let arena = Arena::new();
     let options = create_options();
-    let root = parse_document(&arena, source, &options);
+    let wrapped;
+    let input = if (opts.html_as_images || crate::reader_mode()) && crate::html::is_page(source) {
+        wrapped = crate::html::fence(source);
+        &wrapped
+    } else {
+        source
+    };
+    let root = parse_document(&arena, input, &options);
 
     let wrap_width = wrap_width.max(1) as usize;
     let code_block_max_width = (max_width.max(1) as usize).max(wrap_width);
@@ -266,6 +276,8 @@ fn parse_with_all_options_internal<S: BuildHasher>(
         link_refs: Vec::new(),
         footnotes: HashMap::new(),
         code_blocks: Vec::new(),
+        html_sources: HashMap::new(),
+        html_as_images: opts.html_as_images,
         mermaid_sources: HashMap::new(),
         math_sources: HashMap::new(),
         image_heights,
@@ -288,6 +300,7 @@ fn parse_with_all_options_internal<S: BuildHasher>(
             links: ctx.link_refs,
             footnotes: ctx.footnotes,
             code_blocks: ctx.code_blocks,
+            html_sources: ctx.html_sources,
             mermaid_sources: ctx.mermaid_sources,
             math_sources: ctx.math_sources,
         },
@@ -329,6 +342,8 @@ struct ParseContext<'h, S: BuildHasher = std::collections::hash_map::RandomState
     link_refs: Vec<LinkRef>,
     footnotes: HashMap<String, usize>,
     code_blocks: Vec<CodeBlockRef>,
+    html_sources: HashMap<String, String>,
+    html_as_images: bool,
     mermaid_sources: HashMap<String, String>,
     math_sources: HashMap<String, String>,
     image_heights: &'h HashMap<String, usize, S>,
@@ -339,6 +354,33 @@ struct ParseContext<'h, S: BuildHasher = std::collections::hash_map::RandomState
     math_as_images: bool,
     failed_math_srcs: &'h HashSet<String>,
     no_inline_math: bool,
+}
+
+fn html_block<S: BuildHasher>(ctx: &mut ParseContext<'_, S>, source: &str) -> bool {
+    let key = format!("html://{}", ctx.html_sources.len());
+    ctx.html_sources.insert(key.clone(), source.to_owned());
+    if !ctx.html_as_images || ctx.failed_mermaid_srcs.contains(source) {
+        return false;
+    }
+    let hint = if crate::html::requires_runtime(source) {
+        "HTML · 静态预览，不运行脚本或视频 · v 源码"
+    } else {
+        "HTML · v 源码"
+    };
+    ctx.lines
+        .push(RenderedLine::new(hint.to_owned(), LineType::Image));
+    let start = ctx.lines.len();
+    let height = ctx.image_heights.get(&key).copied().unwrap_or(1).max(1);
+    ctx.lines
+        .extend((0..height).map(|_| RenderedLine::new(String::new(), LineType::Image)));
+    ctx.images.push(ImageRef {
+        alt: "HTML".into(),
+        src: key,
+        line_range: start..ctx.lines.len(),
+    });
+    ctx.lines
+        .push(RenderedLine::new(String::new(), LineType::Empty));
+    true
 }
 
 fn process_node<'a, S: BuildHasher>(
@@ -493,6 +535,13 @@ fn process_node<'a, S: BuildHasher>(
             let literal = code_block.literal.clone();
             let language = info.split_whitespace().next().filter(|s| !s.is_empty());
 
+            if language.is_some_and(|lang| {
+                lang.eq_ignore_ascii_case("html") || lang.eq_ignore_ascii_case("htm")
+            }) && html_block(ctx, &literal)
+            {
+                return;
+            }
+
             // Store mermaid diagram sources for optional image rendering.
             if language == Some("mermaid") {
                 let trimmed_source = literal.trim_end().to_string();
@@ -542,7 +591,7 @@ fn process_node<'a, S: BuildHasher>(
             }
 
             // Render ```math code blocks as math (image or text)
-            if language == Some("math") {
+            if matches!(language, Some("math" | "latex" | "tex")) {
                 let trimmed_source = literal.trim_end().to_string();
                 let source_failed = ctx.failed_math_srcs.contains(&trimmed_source);
                 if ctx.math_as_images && !source_failed {
@@ -865,6 +914,19 @@ fn process_node<'a, S: BuildHasher>(
         }
 
         NodeValue::HtmlBlock(html_block) => {
+            let raw = html_block.literal.trim();
+            if (ctx.html_as_images || crate::reader_mode())
+                && !raw.starts_with("<!--")
+                && !raw.starts_with("<img ")
+            {
+                if !self::html_block(ctx, raw) {
+                    ctx.lines.extend(
+                        raw.lines()
+                            .map(|line| RenderedLine::new(line.to_owned(), LineType::CodeBlock)),
+                    );
+                }
+                return;
+            }
             for (src, alt) in extract_html_images(&html_block.literal) {
                 emit_html_image(ctx, &src, &alt);
             }

@@ -30,7 +30,9 @@ impl App {
         match msg {
             Message::ToggleWatch => {
                 if model.watch_enabled {
-                    match Self::make_file_watcher(&model.file_path) {
+                    match Self::make_file_watcher(
+                        model.reader_root.as_ref().unwrap_or(&model.file_path),
+                    ) {
                         Ok(watcher) => {
                             *file_watcher = Some(watcher);
                             model.show_toast(ToastLevel::Info, "Watching file changes");
@@ -54,6 +56,21 @@ impl App {
                 }
             }
             Message::ForceReload | Message::FileChanged => {
+                // The adapter writes only the root answer. A new shortcut press
+                // while reading a linked file should return to that answer.
+                if matches!(msg, Message::FileChanged)
+                    && !model.editor_mode
+                    && let Some(root) = model.reader_root.clone()
+                    && model.file_path != root
+                {
+                    match model.load_file(&root) {
+                        Ok(()) => model.link_history.clear(),
+                        Err(err) => {
+                            model.show_toast(ToastLevel::Error, format!("Return failed: {err}"));
+                        }
+                    }
+                    return;
+                }
                 let previous_answer = model.watched_answer_hash();
                 if model.editor_mode {
                     // Don't reload while editing — check for conflict instead

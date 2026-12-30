@@ -3930,3 +3930,19 @@ fn reader_nested_links_restore_offsets_and_use_source_dir_only_at_root() {
     assert_eq!(model.viewport.offset(), 0);
     assert!(model.link_history.is_empty());
 }
+
+#[test]
+fn reader_refresh_from_a_link_returns_to_the_updated_root() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("answer.md");
+    let child = dir.path().join("chapter.html");
+    std::fs::write(&root, "new answer").unwrap();
+    std::fs::write(&child, "<h1>chapter</h1>").unwrap();
+    let mut model = Model::new(child, Document::parse("chapter").unwrap(), (80, 12));
+    model.reader_root = Some(root.clone());
+    model.link_history.push((root.clone(), 17, Some(2)));
+    App::handle_message_side_effects(&mut model, &mut None, &Message::FileChanged);
+    assert_eq!(model.file_path, root);
+    assert!(model.link_history.is_empty());
+    assert_eq!(model.document.source(), "new answer");
+}

@@ -324,6 +324,11 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => return Some(Message::GoToTop),
             KeyCode::Char('G') | KeyCode::End => return Some(Message::GoToBottom),
             KeyCode::Char('/') => return Some(Message::StartSearch),
+            KeyCode::Char('v')
+                if crate::reader_mode() && !model.document.html_sources().is_empty() =>
+            {
+                return Some(Message::ToggleHtml);
+            }
             KeyCode::Char('m') if crate::reader_mode() => return Some(Message::ToggleMouse),
             KeyCode::Char('w') => return Some(Message::ToggleWatch),
             KeyCode::Char('R' | 'r') => return Some(Message::ForceReload),

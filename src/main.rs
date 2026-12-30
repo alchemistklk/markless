@@ -223,6 +223,15 @@ fn relaunch_with_theme(mode: HighlightBackground, raw_args: &[String]) -> Result
 }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--internal-render-html")) {
+        let width = args.next().context("Missing HTML width")?;
+        let height = args.next().context("Missing cell height")?;
+        return markless::paint_stdin(
+            width.to_string_lossy().parse()?,
+            height.to_string_lossy().parse()?,
+        );
+    }
     // Restore terminal state on panic so the shell isn't left in raw mode
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

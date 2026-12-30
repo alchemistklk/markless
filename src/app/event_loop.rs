@@ -314,7 +314,8 @@ impl App {
 
         loop {
             // Recreate watcher if the viewed file changed (e.g. browse mode navigation)
-            if model.watch_enabled && model.file_path != watched_path {
+            if model.watch_enabled && model.reader_root.is_none() && model.file_path != watched_path
+            {
                 match Self::make_file_watcher(&model.file_path) {
                     Ok(w) => file_watcher = Some(w),
                     Err(err) => {

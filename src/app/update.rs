@@ -58,6 +58,8 @@ pub enum Message {
     ToggleWatch,
     /// Let the terminal select individual characters instead of whole lines.
     ToggleMouse,
+    /// Switch between static HTML and selectable source.
+    ToggleHtml,
     /// Toggle help overlay
     ToggleHelp,
     /// Hide help overlay
@@ -307,6 +309,17 @@ pub fn update(mut model: Model, msg: Message) -> Model {
         }
 
         // File watching
+        Message::ToggleHtml => {
+            model.clear_selection();
+            model.html_source = !model.html_source;
+            model.reflow_layout();
+            let label = if model.html_source {
+                "HTML 源码 · v 返回预览"
+            } else {
+                "HTML 静态预览"
+            };
+            model.show_toast(crate::app::ToastLevel::Info, label);
+        }
         Message::ToggleMouse => {
             model.clear_selection();
             model.mouse_enabled = !model.mouse_enabled;

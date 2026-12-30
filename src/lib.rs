@@ -42,6 +42,9 @@ pub mod document;
 pub mod editor;
 mod fonts;
 pub mod highlight;
+mod html;
+#[doc(hidden)]
+pub use html::paint_stdin;
 pub mod image;
 pub mod input;
 pub mod math;
