@@ -7,6 +7,8 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::document::{InlineStyle, LineType};
 
+const READER_HEADING: Color = Color::Magenta;
+
 /// Get the style for a given line type.
 ///
 /// Uses semantic ANSI colors that respect the terminal's theme.
@@ -19,12 +21,13 @@ fn line_style(line_type: &LineType, reader: bool) -> Style {
         // Keep the terminal foreground for prose and let Rex supply the Alchemy palette.
         return match line_type {
             LineType::Heading(level) => {
-                Style::default().fg(Color::Blue).add_modifier(match level {
-                    1 => Modifier::BOLD | Modifier::UNDERLINED,
-                    2 => Modifier::BOLD,
-                    3 => Modifier::BOLD | Modifier::ITALIC,
-                    _ => Modifier::ITALIC,
-                })
+                Style::default()
+                    .fg(READER_HEADING)
+                    .add_modifier(match level {
+                        1 | 2 => Modifier::BOLD,
+                        3 => Modifier::BOLD | Modifier::ITALIC,
+                        _ => Modifier::ITALIC,
+                    })
             }
             LineType::BlockQuote => Style::default()
                 .fg(Color::DarkGray)
@@ -167,7 +170,7 @@ fn inline_style(base: Style, inline: InlineStyle, reader: bool) -> Style {
                 style = style.fg(Color::Green);
             } else if inline.link {
                 style = style.fg(Color::Blue);
-            } else if inline.strong && base.fg != Some(Color::Blue) {
+            } else if inline.strong && base.fg != Some(READER_HEADING) {
                 style = style.fg(Color::Yellow);
             }
         }
@@ -382,17 +385,25 @@ mod tests {
     use crate::document::InlineColor;
 
     #[test]
-    fn reader_uses_codex_heading_levels_and_terminal_foreground() {
+    fn reader_distinguishes_headings_from_links() {
         assert_eq!(line_style(&LineType::Paragraph, true), Style::default());
+        let link = inline_style(
+            Style::default(),
+            InlineStyle {
+                link: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(link.fg, Some(Color::Blue));
+        assert!(link.add_modifier.contains(Modifier::UNDERLINED));
         for level in 1..=6 {
             let style = line_style(&LineType::Heading(level), true);
-            assert_eq!(style.fg, Some(Color::Blue));
+            assert_eq!(style.fg, Some(Color::Magenta));
+            assert_ne!(style.fg, link.fg);
             assert_eq!(style.add_modifier.contains(Modifier::BOLD), level <= 3);
             assert_eq!(style.add_modifier.contains(Modifier::ITALIC), level >= 3);
-            assert_eq!(
-                style.add_modifier.contains(Modifier::UNDERLINED),
-                level == 1
-            );
+            assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
         }
     }
 
