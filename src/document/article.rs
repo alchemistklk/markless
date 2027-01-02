@@ -115,11 +115,12 @@ fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[derive(Debug, Default)]
 pub struct ImageAssets {
     images: HashMap<String, (Asset, (u32, u32))>,
+    pub has_fallback: bool,
 }
 
 impl ImageAssets {
-    /// Preserve the existing renderer for mixed vector sources and formats
-    /// beyond the article decoder. Never fetch a remote asset.
+    /// Classify each reference separately. A missing image, diagram or
+    /// unsupported format must not disqualify its siblings from the worker.
     pub fn from_markdown(doc: &Document, base: &Path) -> Option<Arc<Self>> {
         let mut assets = Self::default();
         let base = if base.as_os_str().is_empty() {
@@ -131,12 +132,16 @@ impl ImageAssets {
             if assets.images.contains_key(&image.src) {
                 continue;
             }
-            let asset = Asset::new(&image.src, base)?;
-            let (w, h) = asset.dimensions()?;
-            if w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS {
-                return None;
+            if let Some(asset) = Asset::new(&image.src, base)
+                && let Some((w, h)) = asset.dimensions()
+                && w > 0
+                && h > 0
+                && w.saturating_mul(h) <= MAX_PIXELS
+            {
+                assets.images.insert(image.src.clone(), (asset, (w, h)));
+            } else {
+                assets.has_fallback = true;
             }
-            assets.images.insert(image.src.clone(), (asset, (w, h)));
         }
         (!assets.images.is_empty()).then(|| Arc::new(assets))
     }

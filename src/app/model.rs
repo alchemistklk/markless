@@ -309,7 +309,14 @@ impl Model {
         self.sync_reader_cells();
         if self.use_progressive_images() {
             self.load_article_images();
-            return;
+            if self
+                .progressive
+                .markdown
+                .as_ref()
+                .is_none_or(|assets| !assets.has_fallback)
+            {
+                return;
+            }
         }
         let Some(picker) = &self.picker else { return };
 
@@ -392,10 +399,17 @@ impl Model {
             // Visible images take priority over prefetch, including repeated references.
             images_to_process.sort_by_key(|(offscreen, _)| *offscreen);
             let mut keep = HashSet::new();
-            images_to_process.retain(|(_, src)| keep.insert(src.clone()));
-            // A resize must invalidate even the protocols deferred to later frames.
+            // The worker owns resize invalidation for the images it manages.
+            // Keep both kinds of image in the shared viewport cache.
+            let managed = |src: &str| {
+                self.progressive
+                    .markdown
+                    .as_ref()
+                    .is_some_and(|assets| assets.dimensions(src).is_some())
+            };
+            images_to_process.retain(|(_, src)| keep.insert(src.clone()) && !managed(src));
             self.image_protocols
-                .retain(|src, _| !width_changed && keep.contains(src));
+                .retain(|src, _| keep.contains(src) && (!width_changed || managed(src)));
             self.original_images.retain(|src, _| {
                 let rerender = reader_graphics
                     && width_changed
@@ -775,7 +789,12 @@ impl Model {
         let mermaid = self.should_render_mermaid_as_images();
         let math = self.should_render_math_as_images();
         if let Some(images) = &self.progressive.markdown {
-            self.image_layout_heights = self.article_heights(images);
+            // Preserve rows measured by the compatibility renderer, including
+            // offscreen figures whose pixels have already been evicted.
+            self.image_layout_heights
+                .retain(|src, _| images.dimensions(src).is_none());
+            self.image_layout_heights
+                .extend(self.article_heights(images));
         }
         let parsed = if let Some(article) = &self.document.article {
             if self.html_source {

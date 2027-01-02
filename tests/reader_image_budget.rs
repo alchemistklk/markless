@@ -112,3 +112,72 @@ fn reader_image_budget() {
     model = update(model, Message::Resize(96, 16));
     assert_eq!(ranges(&model)[2].len(), 6);
 }
+
+#[test]
+fn mixed_sources_keep_independent_loading_and_layout() {
+    if !markless::reader_mode() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MARKLESS_READER", "1")
+            .args([
+                "--exact",
+                "mixed_sources_keep_independent_loading_and_layout",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.md");
+    std::fs::write(
+        &path,
+        "![missing](missing.jpg)\n\n![plot](plot.png)\n\n![legacy](legacy.gif)\n\nAfter",
+    )
+    .unwrap();
+    for name in ["plot.png", "legacy.gif"] {
+        image::RgbaImage::new(400, 240)
+            .save(dir.path().join(name))
+            .unwrap();
+    }
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize((8, 16));
+    picker.set_protocol_type(ProtocolType::Kitty);
+    let mut model =
+        Model::new(path.clone(), Document::empty(), (100, 50)).with_picker(Some(picker));
+    model.load_file(&path).unwrap();
+    model.load_nearby_images();
+    // Only the compatibility image may have decoded on the first frame.
+    assert!(!model.image_protocols.contains_key("plot.png"));
+    assert!(model.image_protocols.contains_key("legacy.gif"));
+    for width in [100, 36, 100] {
+        model = update(model, Message::Resize(width, 50));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            model.load_nearby_images();
+            if model.image_protocols.contains_key("plot.png")
+                && model.image_protocols.contains_key("legacy.gif")
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(model.image_protocols.len(), 2);
+        let images = model.document.images();
+        assert_eq!(images[0].line_range.len(), 1);
+        let rows = if width == 36 { 9 } else { 15 };
+        for image in &images[1..] {
+            assert_eq!(image.line_range.len(), rows);
+            assert_eq!(usize::from(size(&model, &image.src).1), rows);
+            assert_eq!(
+                model
+                    .document
+                    .line_at(image.line_range.end)
+                    .unwrap()
+                    .content(),
+                image.alt
+            );
+        }
+    }
+}

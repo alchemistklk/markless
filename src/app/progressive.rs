@@ -167,7 +167,7 @@ impl Model {
         if self.document.article.is_some() {
             return true;
         }
-        if !crate::reader_mode() || self.document.images().is_empty() || self.html_source {
+        if !crate::reader_mode() || self.document.images().is_empty() {
             return false;
         }
         if !self.progressive.checked_markdown
@@ -198,14 +198,15 @@ impl Model {
             return;
         };
         let Some(picker) = &self.picker else { return };
-        if !self.progressive.article.ptr_eq(&Arc::downgrade(&article)) || self.html_source {
+        let showing_source = self.document.article.is_some() && self.html_source;
+        if !self.progressive.article.ptr_eq(&Arc::downgrade(&article)) || showing_source {
             self.progressive = Progressive {
                 article: Arc::downgrade(&article),
                 ..Progressive::default()
             };
             self.image_protocols.clear();
         }
-        if self.html_source {
+        if showing_source {
             return;
         }
         let start = self.viewport.offset();
@@ -273,7 +274,8 @@ impl Model {
         }
 
         let Some(next) = nearby.into_iter().find(|image| {
-            !self.progressive.failed.contains(&image.src)
+            article.dimensions(&image.src).is_some()
+                && !self.progressive.failed.contains(&image.src)
                 && !self.image_protocols.contains_key(&image.src)
         }) else {
             return;

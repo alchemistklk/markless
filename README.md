@@ -42,9 +42,10 @@ On macOS, one example is JetBrainsMono Nerd Font Mono with PingFang SC at 11 pt.
 
 Images keep their aspect ratio and fit within 88 columns and 24 rows.
 The reader also limits image height to 40% of the visible pane, with a
-minimum of one row. In Rex, Markdown documents containing only supported local
-or embedded PNG, JPEG and WebP images use the article background worker.
-Other Markdown image formats and protocols can still decode synchronously.
+minimum of one row. In Rex, supported local or embedded PNG, JPEG and WebP
+images in Markdown load in the background, even alongside missing files or
+other image formats. Other Markdown image formats and terminal protocols
+can still decode synchronously.
 
 Standalone HTML articles with images, links or a main section use native
 text, headings, tables and links. Press **o** to review

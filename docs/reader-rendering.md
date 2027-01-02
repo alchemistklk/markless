@@ -34,10 +34,13 @@ HTML articles reserve rows from image dimensions before decoding pixels.
 A single background worker decodes and scales images near the viewport.
 Article assets are restricted to supported embedded images and local files
 under the article base directory. Remote image URLs must not trigger fetches.
-On Kitty, a Markdown document with only supported raster sources uses
-the same image worker. Other Markdown documents use the synchronous
-compatibility path, so a costly decode can still delay a frame. With graphics disabled or an asset unavailable, keep
-alt text and links readable without exposing encoded data or internal keys.
+On Kitty, Markdown classifies each image independently. The worker handles
+supported raster images while the synchronous renderer handles other sources.
+Both paths retain the same viewport range. Reflow preserves measured heights
+from both paths, even after eviction. A missing file must not force other
+images to decode on the UI thread. With graphics disabled or an asset
+unavailable, keep alt text and links readable without exposing encoded data
+or internal keys.
 
 Kitty can encode a whole image row in one buffer cell. Give that cell the
 visible row width so Ratatui's frame diff can repaint uncovered cells when
@@ -49,6 +52,8 @@ scrolling from a wide image to a narrower one or back to selected text.
   content and mixed articles.
 - Run `cargo test --test reader_layout --test reader_selection --test reader_fallback`
   for column bounds, reverse drags and disabled graphics.
+- Run `cargo test --test reader_image_budget` for mixed image formats,
+  missing files, resize and cache eviction.
 - Run `cargo test --lib kitty_scroll` to replay frame differences across
   cached images and selected text.
 - In Rex, resize a split while reading an illustrated article. Scroll in both
