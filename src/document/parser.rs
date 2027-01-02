@@ -256,6 +256,33 @@ fn parse_with_all_options_internal<S: BuildHasher>(
     image_heights: &HashMap<String, usize, S>,
     opts: &DiagramRenderOpts<'_>,
 ) -> Document {
+    parse_input(source, wrap_width, max_width, image_heights, opts, false)
+}
+
+pub(super) fn parse_article(
+    source: &str,
+    wrap_width: u16,
+    max_width: u16,
+    image_heights: &HashMap<String, usize>,
+) -> Document {
+    parse_input(
+        source,
+        wrap_width,
+        max_width,
+        image_heights,
+        &DiagramRenderOpts::default(),
+        true,
+    )
+}
+
+fn parse_input<S: BuildHasher>(
+    source: &str,
+    wrap_width: u16,
+    max_width: u16,
+    image_heights: &HashMap<String, usize, S>,
+    opts: &DiagramRenderOpts<'_>,
+    article: bool,
+) -> Document {
     let arena = Arena::new();
     let options = create_options();
     let wrapped;
@@ -270,6 +297,7 @@ fn parse_with_all_options_internal<S: BuildHasher>(
     let wrap_width = wrap_width.max(1) as usize;
     let code_block_max_width = (max_width.max(1) as usize).max(wrap_width);
     let mut ctx = ParseContext {
+        article,
         lines: Vec::new(),
         headings: Vec::new(),
         images: Vec::new(),
@@ -336,6 +364,7 @@ fn create_options() -> Options {
 
 /// Mutable context threaded through recursive node processing.
 struct ParseContext<'h, S: BuildHasher = std::collections::hash_map::RandomState> {
+    article: bool,
     lines: Vec<RenderedLine>,
     headings: Vec<HeadingRef>,
     images: Vec<ImageRef>,
@@ -409,13 +438,31 @@ fn process_node<'a, S: BuildHasher>(
                 id: None, // TODO: Extract from header_ids
             });
 
+            let link_start = ctx.link_refs.len();
             collect_inline_elements(node, line_num, &mut ctx.images, &mut ctx.link_refs);
 
-            let prefix = "#".repeat(heading.level as usize);
-            ctx.lines.push(RenderedLine::new(
-                format!("{prefix} {text}"),
-                LineType::Heading(heading.level),
-            ));
+            let line_type = LineType::Heading(heading.level);
+            if crate::reader_mode() {
+                let spans = collect_inline_spans(node);
+                for row in wrap_spans(&spans, ctx.wrap_width, "", "") {
+                    ctx.lines.push(RenderedLine::with_spans(
+                        spans_to_string(&row),
+                        line_type,
+                        row,
+                    ));
+                }
+                let extra = fixup_link_lines(
+                    &mut ctx.link_refs[link_start..],
+                    &ctx.lines[line_num..],
+                    line_num,
+                    0,
+                );
+                ctx.link_refs.extend(extra);
+            } else {
+                let prefix = "#".repeat(heading.level as usize);
+                ctx.lines
+                    .push(RenderedLine::new(format!("{prefix} {text}"), line_type));
+            }
             ctx.lines
                 .push(RenderedLine::new(String::new(), LineType::Empty));
         }
@@ -461,20 +508,33 @@ fn process_node<'a, S: BuildHasher>(
                     emit_paragraph_with_math_blocks(node, ctx, "", "");
                 } else {
                     // Regular paragraph text with inline styling and wrapping
-                    let spans = collect_inline_spans(node);
+                    let mut spans = collect_inline_spans(node);
+                    let (line_type, width) = if ctx.article
+                        && let Some(first) = spans.first_mut()
+                        && let Some(text) = first.text().strip_prefix('\u{e000}')
+                    {
+                        if ctx
+                            .lines
+                            .last()
+                            .is_some_and(|line| *line.line_type() == LineType::Empty)
+                        {
+                            ctx.lines.pop();
+                        }
+                        *first = InlineSpan::new(text.to_owned(), first.style());
+                        (LineType::Caption, ctx.wrap_width.saturating_sub(2).max(1))
+                    } else {
+                        (LineType::Paragraph, ctx.wrap_width)
+                    };
                     // Collect links with a placeholder line number (will be fixed up after wrapping)
                     let link_start = ctx.link_refs.len();
                     collect_inline_elements(node, 0, &mut ctx.images, &mut ctx.link_refs);
 
                     let base_line = ctx.lines.len();
-                    let wrapped = wrap_spans(&spans, ctx.wrap_width, "", "");
+                    let wrapped = wrap_spans(&spans, width, "", "");
                     for line_spans in wrapped {
                         let content = spans_to_string(&line_spans);
-                        ctx.lines.push(RenderedLine::with_spans(
-                            content,
-                            LineType::Paragraph,
-                            line_spans,
-                        ));
+                        ctx.lines
+                            .push(RenderedLine::with_spans(content, line_type, line_spans));
                     }
 
                     // Fix up link line numbers: find which wrapped line contains each link's text
@@ -486,39 +546,11 @@ fn process_node<'a, S: BuildHasher>(
                     );
                     ctx.link_refs.extend(extra);
                 }
+            } else if crate::reader_mode() && !ctx.article {
+                emit_mixed_figures(node, ctx);
             } else {
                 for (alt, src) in child_images {
-                    let height_lines = ctx.image_heights.get(&src).copied().unwrap_or(1).max(1);
-                    let has_caption = ctx.image_heights.contains_key(&src) && !alt.is_empty();
-                    let start_line = ctx.lines.len();
-                    let label = format!("[Image: {}]", if alt.is_empty() { &src } else { &alt });
-
-                    if has_caption {
-                        ctx.lines
-                            .push(RenderedLine::new(format!("    {alt}"), LineType::Image));
-                    }
-
-                    // First line shows the image placeholder/alt text
-                    ctx.lines
-                        .push(RenderedLine::new(label.clone(), LineType::Image));
-                    ctx.link_refs.push(LinkRef {
-                        text: label,
-                        url: src.clone(),
-                        line: start_line + usize::from(has_caption),
-                    });
-
-                    // Reserve additional lines for image content (empty Image lines)
-                    for _ in 1..height_lines {
-                        ctx.lines
-                            .push(RenderedLine::new(String::new(), LineType::Image));
-                    }
-
-                    let end_line = ctx.lines.len();
-                    ctx.images.push(ImageRef {
-                        alt: alt.clone(),
-                        src: src.clone(),
-                        line_range: start_line + usize::from(has_caption)..end_line,
-                    });
+                    emit_image(ctx, &src, &alt);
                 }
             }
             ctx.lines
@@ -871,36 +903,7 @@ fn process_node<'a, S: BuildHasher>(
         }
 
         NodeValue::Image(image) => {
-            let alt = extract_text(node);
-            let src = image.url.clone();
-            let line_num = ctx.lines.len();
-            let label = format!("[Image: {}]", if alt.is_empty() { &src } else { &alt });
-            let height_lines = ctx.image_heights.get(&src).copied().unwrap_or(1).max(1);
-            let has_caption = ctx.image_heights.contains_key(&src) && !alt.is_empty();
-
-            ctx.images.push(ImageRef {
-                alt: alt.clone(),
-                src: src.clone(),
-                line_range: line_num + usize::from(has_caption)
-                    ..line_num + usize::from(has_caption) + height_lines,
-            });
-
-            ctx.link_refs.push(LinkRef {
-                text: label.clone(),
-                url: src,
-                line: line_num + usize::from(has_caption),
-            });
-
-            if has_caption {
-                ctx.lines
-                    .push(RenderedLine::new(format!("    {alt}"), LineType::Image));
-            }
-            ctx.lines.push(RenderedLine::new(label, LineType::Image));
-
-            for _ in 1..height_lines {
-                ctx.lines
-                    .push(RenderedLine::new(String::new(), LineType::Image));
-            }
+            emit_image(ctx, &image.url, &extract_text(node));
         }
 
         NodeValue::HtmlBlock(html_block) => {
@@ -918,13 +921,17 @@ fn process_node<'a, S: BuildHasher>(
                 return;
             }
             for (src, alt) in extract_html_images(&html_block.literal) {
-                emit_html_image(ctx, &src, &alt);
+                emit_image(ctx, &src, &alt);
+                ctx.lines
+                    .push(RenderedLine::new(String::new(), LineType::Empty));
             }
         }
 
         NodeValue::HtmlInline(html) => {
             for (src, alt) in extract_html_images(html) {
-                emit_html_image(ctx, &src, &alt);
+                emit_image(ctx, &src, &alt);
+                ctx.lines
+                    .push(RenderedLine::new(String::new(), LineType::Empty));
             }
             // Also process children (nested inline HTML may wrap content)
             for child in node.children() {
@@ -1467,7 +1474,7 @@ fn render_table<'a>(
     }
 
     if table_width(&col_widths) > width {
-        return render_stacked_table(&rows, width, link_refs);
+        return render_stacked_table(&rows, width, link_refs, has_header && crate::reader_mode());
     }
     let mid = render_table_inner_divider(&col_widths);
 
@@ -1551,29 +1558,145 @@ fn render_stacked_table(
     rows: &[Vec<TableCellRender>],
     width: usize,
     links: &mut Vec<LinkRef>,
+    repeat_headers: bool,
 ) -> Vec<RenderedLine> {
     let mut output = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
+    let (headers, records) = if repeat_headers && rows.len() > 1 {
+        (rows[0].as_slice(), &rows[1..])
+    } else {
+        (&[][..], rows)
+    };
+    // Link fixup can split a label. Keep the original for subsequent records.
+    let header_links: Vec<_> = headers
+        .iter()
+        .map(|cell| links[cell.links.clone()].to_vec())
+        .collect();
+    for (index, row) in records.iter().enumerate() {
         if index > 0 {
             output.push(RenderedLine::new("─".repeat(width), LineType::Table));
         }
-        for cell in row {
-            let start = output.len();
-            for spans in wrap_spans(&cell.spans, width, "", "") {
-                output.push(RenderedLine::with_spans(
-                    spans_to_string(&spans),
-                    LineType::Table,
-                    spans,
-                ));
+        for (column, cell) in row.iter().enumerate() {
+            let mut spans = Vec::new();
+            if let Some(header) = headers.get(column) {
+                let range = if index == 0 {
+                    header.links.clone()
+                } else {
+                    let start = links.len();
+                    links.extend_from_slice(&header_links[column]);
+                    start..links.len()
+                };
+                let style = InlineStyle {
+                    strong: true,
+                    ..InlineStyle::default()
+                };
+                if header.text.is_empty() {
+                    spans.push(InlineSpan::new(format!("#{}", column + 1), style));
+                } else {
+                    spans.extend(header.spans.iter().map(|span| {
+                        let mut style = span.style();
+                        style.strong = true;
+                        InlineSpan::new(span.text().to_owned(), style)
+                    }));
+                }
+                let label_width: usize = spans.iter().map(|span| display_width(span.text())).sum();
+                if label_width + 2 + display_width(&cell.text) <= width {
+                    spans.push(InlineSpan::new(": ".into(), style));
+                    for link in &mut links[range] {
+                        link.line = output.len();
+                    }
+                } else {
+                    // Give the value the full width before breaking a long number.
+                    push_stacked_cell(&mut output, &spans, width, links, range);
+                    spans.clear();
+                }
             }
-            if !cell.links.is_empty() {
-                let extra =
-                    fixup_link_lines(&mut links[cell.links.clone()], &output[start..], start, 0);
-                links.extend(extra);
-            }
+            let value = if spans.is_empty() {
+                &cell.spans
+            } else {
+                spans.extend_from_slice(&cell.spans);
+                &spans
+            };
+            push_stacked_cell(&mut output, value, width, links, cell.links.clone());
         }
     }
     output
+}
+
+fn push_stacked_cell(
+    output: &mut Vec<RenderedLine>,
+    spans: &[InlineSpan],
+    width: usize,
+    links: &mut Vec<LinkRef>,
+    range: std::ops::Range<usize>,
+) {
+    let start = output.len();
+    for line in wrap_spans(spans, width, "", "") {
+        output.push(RenderedLine::with_spans(
+            spans_to_string(&line),
+            LineType::Table,
+            line,
+        ));
+    }
+    if !range.is_empty() {
+        let extra = fixup_link_lines(&mut links[range], &output[start..], start, 0);
+        links.extend(extra);
+    }
+}
+
+#[cfg(test)]
+mod stacked_table_tests {
+    use super::*;
+
+    fn cell(text: &str) -> TableCellRender {
+        TableCellRender {
+            text: text.into(),
+            spans: vec![InlineSpan::new(text.into(), InlineStyle::default())],
+            links: 0..0,
+        }
+    }
+
+    #[test]
+    fn repeat_labels_and_use_full_width_for_decimal_values() {
+        let rows = vec![
+            vec![cell("名称"), cell("Rate")],
+            vec![cell("👩‍💻"), cell("-0.00001230")],
+            vec![cell("乙"), cell("12.5000")],
+        ];
+        let lines = render_stacked_table(&rows, 12, &mut Vec::new(), true);
+        assert!(lines.iter().all(|line| display_width(line.content()) <= 12));
+        assert_eq!(
+            lines.iter().map(RenderedLine::content).collect::<Vec<_>>(),
+            [
+                "名称: 👩‍💻",
+                "Rate",
+                "-0.00001230",
+                "────────────",
+                "名称: 乙",
+                "Rate",
+                "12.5000"
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_wrapped_header_links_follow_each_record() {
+        let mut header = cell("abcdef");
+        header.links = 0..1;
+        let mut links = vec![LinkRef {
+            text: header.text.clone(),
+            url: "https://example.org".into(),
+            line: 0,
+        }];
+        let rows = vec![vec![header], vec![cell("1")], vec![cell("2")]];
+        let lines = render_stacked_table(&rows, 3, &mut links, true);
+        assert_eq!(
+            links.iter().map(|link| link.line).collect::<Vec<_>>(),
+            [0, 1, 4, 5]
+        );
+        for link in links {
+            assert_eq!(lines[link.line].content(), link.text);
+        }
+    }
 }
 
 fn render_table_inner_divider(widths: &[usize]) -> String {
@@ -1639,7 +1762,11 @@ fn render_csv_as_table(csv_content: &str, width: usize) -> Vec<RenderedLine> {
         let cells: Vec<TableCellRender> = record
             .iter()
             .map(|field| {
-                let text = field.trim().to_string();
+                let text = if crate::reader_mode() {
+                    field.trim().replace(['\r', '\n', '\t'], " ")
+                } else {
+                    field.trim().to_string()
+                };
                 let spans = vec![InlineSpan::new(text.clone(), InlineStyle::default())];
                 TableCellRender {
                     text,
@@ -1682,7 +1809,7 @@ fn render_csv_as_table(csv_content: &str, width: usize) -> Vec<RenderedLine> {
     }
 
     if table_width(&col_widths) > width {
-        return render_stacked_table(&rows, width, &mut Vec::new());
+        return render_stacked_table(&rows, width, &mut Vec::new(), crate::reader_mode());
     }
 
     // All columns left-aligned (CSV has no alignment info)
@@ -2007,43 +2134,10 @@ fn wrap_spans(
     prefix_first: &str,
     prefix_next: &str,
 ) -> Vec<Vec<InlineSpan>> {
-    let mut tokens: Vec<InlineSpan> = Vec::new();
-    for span in spans {
-        if crate::reader_mode() && span.style().math {
-            tokens.push(span.clone());
-        } else if crate::reader_mode()
-            && !span.style().code
-            && !span.style().link
-            && !span.text().is_ascii()
-        {
-            // Follow Unicode line-break opportunities between CJK characters.
-            // Keep a number and the following unit together across a space.
-            let text = span.text();
-            let mut start = 0;
-            for end in icu_segmenter::LineSegmenter::new_dictionary()
-                .segment_str(text)
-                .skip(1)
-            {
-                let part = &text[start..end];
-                if part.ends_with(' ')
-                    && part.trim_end().ends_with(|c: char| c.is_ascii_digit())
-                    && text[end..].starts_with(|c: char| c.is_ascii_alphabetic() || c == 'μ')
-                {
-                    continue;
-                }
-                let word = part.trim_end();
-                if !word.is_empty() {
-                    tokens.push(InlineSpan::new(word.to_owned(), span.style()));
-                }
-                if word.len() != part.len() {
-                    tokens.push(InlineSpan::new(part[word.len()..].to_owned(), span.style()));
-                }
-                start = end;
-            }
-        } else {
-            tokens.extend(split_inline_tokens(span));
-        }
+    if crate::reader_mode() {
+        return wrap_reader_spans(spans, width, prefix_first, prefix_next);
     }
+    let tokens = spans.iter().flat_map(split_inline_tokens);
 
     let mut lines: Vec<Vec<InlineSpan>> = Vec::new();
     let mut current: Vec<InlineSpan> = Vec::new();
@@ -2117,6 +2211,172 @@ fn wrap_spans(
 
     lines.push(current);
     lines
+}
+
+// Find breaks in the complete paragraph. A Markdown style boundary can occur
+// inside a word, a punctuation pair, or even an extended grapheme.
+fn wrap_reader_spans(
+    spans: &[InlineSpan],
+    width: usize,
+    prefix_first: &str,
+    prefix_next: &str,
+) -> Vec<Vec<InlineSpan>> {
+    let text = spans_to_string(spans);
+    let mut ends = Vec::with_capacity(spans.len());
+    let mut end = 0;
+    for span in spans {
+        end += span.text().len();
+        ends.push(end);
+    }
+
+    let segmenter = icu_segmenter::LineSegmenter::new_dictionary();
+    let mut breaks = segmenter.segment_str(&text).peekable();
+    let mut lines = Vec::new();
+    let skip_spaces = |from: usize| {
+        text[from..]
+            .grapheme_indices(true)
+            .find(|(_, g)| !g.chars().all(char::is_whitespace))
+            .map_or(text.len(), |(offset, _)| from + offset)
+    };
+    let mut start = skip_spaces(0);
+    loop {
+        let prefix = if lines.is_empty() {
+            prefix_first
+        } else {
+            prefix_next
+        };
+        let available = width.saturating_sub(display_width(prefix));
+        let mut line = Vec::new();
+        if !prefix.is_empty() {
+            line.push(InlineSpan::new(prefix.to_owned(), InlineStyle::default()));
+        }
+
+        let mut columns = 0;
+        let mut preferred = None;
+        let mut fallback = None;
+        let mut stop = text.len();
+        for (offset, cluster) in text[start..].grapheme_indices(true) {
+            let at = start + offset;
+            if offset > 0 {
+                while breaks.next_if(|&pos| pos < at).is_some() {}
+                let before = &text[..at];
+                let after = &text[at..];
+                let safe = !before.ends_with(['（', '《', '〈', '【', '「', '『', '“', '‘', '('])
+                    && !after.starts_with([
+                        '，', '。', '、', '！', '？', '：', '；', '）', '》', '〉', '】', '」',
+                        '』', '”', '’', ',', '.', '!', '?', ':', ';', ')',
+                    ]);
+                if safe {
+                    fallback = Some(at);
+                    if breaks.peek() == Some(&at) {
+                        let idx = ends.partition_point(|&end| end < at);
+                        let style = spans[idx].style();
+                        let internal = at < ends[idx];
+                        let atomic = internal
+                            && (style.math
+                                || ((style.code || style.link) && !before.ends_with(' ')));
+                        let unit = before.ends_with(' ')
+                            && before.trim_end().ends_with(|c: char| c.is_ascii_digit())
+                            && after.starts_with(|c: char| c.is_ascii_alphabetic() || c == 'μ');
+                        if !atomic && !unit {
+                            preferred = Some(at);
+                        }
+                    }
+                }
+            }
+            columns += display_width(cluster);
+            if offset > 0 && columns > available {
+                stop = if cluster.chars().all(char::is_whitespace) {
+                    at
+                } else {
+                    preferred.or(fallback).unwrap_or(at)
+                };
+                break;
+            }
+        }
+
+        let visible_end = if stop == text.len() {
+            stop
+        } else {
+            text[start..stop]
+                .grapheme_indices(true)
+                .rfind(|(_, g)| !g.chars().all(char::is_whitespace))
+                .map_or(start, |(offset, g)| start + offset + g.len())
+        };
+        let mut idx = ends.partition_point(|&end| end <= start);
+        while start < visible_end {
+            let until = ends[idx].min(visible_end);
+            if start < until {
+                line.push(InlineSpan::new(
+                    text[start..until].to_owned(),
+                    spans[idx].style(),
+                ));
+            }
+            start = until;
+            idx += 1;
+        }
+        lines.push(line);
+        start = skip_spaces(stop);
+        if start == text.len() {
+            return lines;
+        }
+    }
+}
+
+#[cfg(test)]
+mod reader_wrap_tests {
+    use super::*;
+
+    fn plain(text: &str) -> InlineSpan {
+        InlineSpan::new(text.to_owned(), InlineStyle::default())
+    }
+
+    #[test]
+    fn punctuation_stays_with_its_neighbor_across_styles() {
+        let strong = InlineStyle {
+            strong: true,
+            ..InlineStyle::default()
+        };
+        let spans = [
+            plain("甲乙"),
+            InlineSpan::new("，".into(), strong),
+            plain("丙"),
+        ];
+        let lines = wrap_reader_spans(&spans, 4, "", "");
+        assert_eq!(
+            lines.iter().map(|l| spans_to_string(l)).collect::<Vec<_>>(),
+            ["甲", "乙，", "丙"]
+        );
+        assert_eq!(lines[1][1].style(), strong);
+
+        let spans = [
+            plain("甲《"),
+            InlineSpan::new("乙".into(), strong),
+            plain("丙"),
+        ];
+        let lines = wrap_reader_spans(&spans, 4, "", "");
+        assert_eq!(spans_to_string(&lines[1]), "《乙");
+    }
+
+    #[test]
+    fn mixed_words_and_graphemes_survive_style_changes() {
+        let emphasis = InlineStyle {
+            emphasis: true,
+            ..InlineStyle::default()
+        };
+        let spans = [plain("甲Ru"), InlineSpan::new("st乙".into(), emphasis)];
+        let lines = wrap_reader_spans(&spans, 6, "> ", "  ");
+        assert_eq!(spans_to_string(&lines[1]), "  Rust");
+        assert_eq!(lines[1][2].style(), emphasis);
+
+        let spans = [
+            plain("👩"),
+            InlineSpan::new("\u{200d}💻e\u{301}".into(), emphasis),
+        ];
+        let lines = wrap_reader_spans(&spans, 1, "", "");
+        assert_eq!(spans_to_string(&lines[0]), "👩‍💻");
+        assert_eq!(spans_to_string(&lines[1]), "e\u{301}");
+    }
 }
 
 fn push_text_with_footnote_fallback(spans: &mut Vec<InlineSpan>, text: &str, style: InlineStyle) {
@@ -2210,6 +2470,62 @@ fn truncate_spans(spans: &[InlineSpan], max_len: usize) -> Vec<InlineSpan> {
         }
     }
     out
+}
+
+/// Keep prose on both sides of an inline figure. Resolve each run's links
+/// before inserting image rows, since their labels can also occur in prose.
+fn emit_mixed_figures<'a, S: BuildHasher>(node: &'a AstNode<'a>, ctx: &mut ParseContext<'_, S>) {
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    let flush =
+        |ctx: &mut ParseContext<'_, S>, spans: &mut Vec<InlineSpan>, links: &mut Vec<LinkRef>| {
+            let start = ctx.lines.len();
+            flush_inline_spans(spans, ctx, LineType::Paragraph, true, "", "");
+            let extra = fixup_link_lines(links, &ctx.lines[start..], start, 0);
+            ctx.link_refs.append(links);
+            ctx.link_refs.extend(extra);
+            spans.clear();
+        };
+    for child in node.children() {
+        let data = child.data.borrow();
+        let (image, target) = match &data.value {
+            NodeValue::Image(_) => (Some(child), None),
+            NodeValue::Link(link) if child.children().count() == 1 => (
+                child
+                    .first_child()
+                    .filter(|n| matches!(n.data.borrow().value, NodeValue::Image(_))),
+                Some(&link.url),
+            ),
+            _ => (None, None),
+        };
+        if let Some(image) = image
+            && let NodeValue::Image(img) = &image.data.borrow().value
+        {
+            flush(ctx, &mut spans, &mut links);
+            if !ctx.lines.is_empty() {
+                ensure_trailing_empty_lines(&mut ctx.lines, 1);
+            }
+            let link_count = ctx.link_refs.len();
+            let start = ctx.lines.len();
+            let alt = extract_text(image);
+            emit_image(ctx, &img.url, &alt);
+            if let Some(target) = target {
+                ctx.link_refs.truncate(link_count);
+                ctx.link_refs.push(LinkRef {
+                    text: alt,
+                    url: target.clone(),
+                    line: start,
+                });
+            }
+            if child.next_sibling().is_some() {
+                ensure_trailing_empty_lines(&mut ctx.lines, 1);
+            }
+        } else {
+            collect_inline_elements(child, ctx.lines.len(), &mut ctx.images, &mut links);
+            collect_inline_spans_recursive(child, InlineStyle::default(), &mut spans);
+        }
+    }
+    flush(ctx, &mut spans, &mut links);
 }
 
 /// Collect images from a paragraph node, returning (alt, src) pairs.
@@ -2471,43 +2787,73 @@ fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
     }
 }
 
-/// Emit an image placeholder for an HTML `<img>` tag.
-fn emit_html_image<S: BuildHasher>(ctx: &mut ParseContext<'_, S>, src: &str, alt: &str) {
-    let line_num = ctx.lines.len();
-    let label = format!("[Image: {}]", if alt.is_empty() { src } else { alt });
-    let height_lines = ctx.image_heights.get(src).copied().unwrap_or(1).max(1);
-    let has_caption = ctx.image_heights.contains_key(src) && !alt.is_empty();
-
-    ctx.images.push(ImageRef {
-        alt: alt.to_string(),
-        src: src.to_string(),
-        line_range: line_num + usize::from(has_caption)
-            ..line_num + usize::from(has_caption) + height_lines,
-    });
-
-    ctx.link_refs.push(LinkRef {
-        text: label.clone(),
-        url: src.to_string(),
-        line: line_num + usize::from(has_caption),
-    });
-
-    if has_caption {
+/// Keep captions outside the image and link hit area. In reader mode they
+/// follow the image, matching the placement of HTML figure captions.
+fn emit_image<S: BuildHasher>(ctx: &mut ParseContext<'_, S>, src: &str, alt: &str) {
+    let height = ctx.image_heights.get(src).copied().unwrap_or(1).max(1);
+    let article = ctx.article && src.starts_with("article://");
+    let below = article || crate::reader_mode();
+    let caption = !alt.is_empty() && (article || ctx.image_heights.contains_key(src));
+    if caption && !below {
         ctx.lines
             .push(RenderedLine::new(format!("    {alt}"), LineType::Image));
     }
-    ctx.lines.push(RenderedLine::new(label, LineType::Image));
-
-    for _ in 1..height_lines {
-        ctx.lines
-            .push(RenderedLine::new(String::new(), LineType::Image));
-    }
+    let start = ctx.lines.len();
+    let label = if below && (caption || src.starts_with("data:")) {
+        "[图片]".to_owned()
+    } else {
+        format!("[Image: {}]", if alt.is_empty() { src } else { alt })
+    };
     ctx.lines
-        .push(RenderedLine::new(String::new(), LineType::Empty));
+        .push(RenderedLine::new(label.clone(), LineType::Image));
+    ctx.lines
+        .extend((1..height).map(|_| RenderedLine::new(String::new(), LineType::Image)));
+    ctx.images.push(ImageRef {
+        alt: alt.to_owned(),
+        src: src.to_owned(),
+        line_range: start..ctx.lines.len(),
+    });
+    if !(article || below && src.starts_with("data:")) {
+        ctx.link_refs.push(LinkRef {
+            text: if caption && below {
+                alt.to_owned()
+            } else {
+                label
+            },
+            url: src.to_owned(),
+            line: start,
+        });
+    }
+    if caption && below {
+        let spans = [InlineSpan::new(alt.to_owned(), InlineStyle::default())];
+        let width = ctx.wrap_width.saturating_sub(2).max(1);
+        for line in wrap_spans(&spans, width, "", "") {
+            ctx.lines.push(RenderedLine::with_spans(
+                spans_to_string(&line),
+                LineType::Caption,
+                line,
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_treats_article_markers_as_ordinary_content() {
+        let doc = parse("\u{e000}text\n\n![alt](article://0)").unwrap();
+        let first = doc.line_at(0).unwrap();
+        assert_eq!(first.content(), "\u{e000}text");
+        assert_eq!(*first.line_type(), LineType::Paragraph);
+        assert_eq!(doc.images()[0].src, "article://0");
+        assert!(
+            doc.visible_lines(0, 10)
+                .iter()
+                .all(|line| *line.line_type() != LineType::Caption)
+        );
+    }
 
     #[test]
     fn test_parse_empty_document() {
@@ -2591,6 +2937,29 @@ mod tests {
         for line in quote_lines {
             assert!(line.content().starts_with("  │ "));
             assert!(unicode_width::UnicodeWidthStr::width(line.content()) <= 30);
+        }
+    }
+
+    #[test]
+    fn heading_wrap_preserves_level_anchor_and_link() {
+        let doc = Document::parse_with_layout("### 中文标题[链接](#target)", 8).unwrap();
+        assert_eq!(doc.headings().len(), 1);
+        let heading = &doc.headings()[0];
+        assert_eq!(heading.level, 3);
+        assert_eq!(heading.text, "中文标题链接");
+        let first = doc.line_at(heading.line).unwrap();
+        assert_eq!(*first.line_type(), LineType::Heading(3));
+        let link = &doc.links()[0];
+        assert_eq!(link.url, "#target");
+        if crate::reader_mode() {
+            assert_eq!(first.content(), "中文标题");
+            assert_eq!(link.line, heading.line + 1);
+            let second = doc.line_at(link.line).unwrap();
+            assert_eq!(*second.line_type(), LineType::Heading(3));
+            assert_eq!(second.content(), "链接");
+        } else {
+            assert_eq!(first.content(), "### 中文标题链接");
+            assert_eq!(link.line, heading.line);
         }
     }
 

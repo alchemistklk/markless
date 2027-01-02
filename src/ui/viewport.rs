@@ -3,6 +3,7 @@
 //! The [`Viewport`] struct tracks the visible area of the document
 //! and handles all scroll operations.
 
+use crate::document::Document;
 use std::ops::Range;
 
 /// Manages the visible portion of a document.
@@ -182,6 +183,51 @@ impl Viewport {
     pub fn set_total_lines(&mut self, total: usize) {
         self.total_lines = total;
         self.offset = self.offset.min(self.max_offset());
+    }
+
+    /// Keep the top row anchored across two layouts of the same reader document.
+    pub(crate) fn reflow_reader(&mut self, old: &Document, new: &Document) {
+        let top = self.offset;
+        self.set_total_lines(new.line_count());
+        if top == 0 {
+            return;
+        }
+
+        // Match by occurrence as the same image can appear several times.
+        let (mut before, mut after) = (0, 0);
+        for (a, b) in old.images().iter().zip(new.images()) {
+            if a.src != b.src || a.line_range.start > top {
+                break;
+            }
+            if a.line_range.contains(&top) {
+                let row = top - a.line_range.start;
+                self.go_to_line(b.line_range.start + row * b.line_range.len() / a.line_range.len());
+                return;
+            }
+            before = a.line_range.end;
+            after = b.line_range.end;
+        }
+
+        // Track text consumed since the preceding image. Wrapping can drop
+        // spaces, and a string search would jump to the first repeated line.
+        let weight = |doc: &Document, row| {
+            doc.line_at(row).map_or(0, |line| {
+                line.content()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .count()
+                    .max(1)
+            })
+        };
+        let mut remaining: usize = (before..top).map(|row| weight(old, row)).sum();
+        for row in after..new.line_count() {
+            let count = weight(new, row);
+            if remaining < count {
+                self.go_to_line(row);
+                break;
+            }
+            remaining -= count;
+        }
     }
 
     /// Calculate the maximum valid offset.
@@ -395,6 +441,33 @@ mod tests {
         vp.scroll_down(80);
         vp.set_total_lines(50);
         assert_eq!(vp.offset(), 26); // max_offset is now 26
+    }
+
+    #[test]
+    fn reader_reflow_keeps_partial_image_and_repeated_text() {
+        let layout = |height| {
+            Document::parse_with_layout_and_image_heights(
+                "![](a.png)\n\n![](a.png)\n\nrepeat\n\nrepeat\n\nend",
+                80,
+                &[("a.png".to_owned(), height)].into(),
+            )
+            .unwrap()
+        };
+        let old = layout(80);
+        let new = layout(40);
+        let mut vp = Viewport::new(80, 2, old.line_count());
+        vp.go_to_line(old.images()[1].line_range.start + 40);
+        vp.reflow_reader(&old, &new);
+        assert_eq!(vp.offset(), new.images()[1].line_range.start + 20);
+
+        let last_repeat = |doc: &Document| {
+            (0..doc.line_count())
+                .rfind(|&row| doc.line_at(row).unwrap().content() == "repeat")
+                .unwrap()
+        };
+        vp.go_to_line(last_repeat(&new));
+        vp.reflow_reader(&new, &old);
+        assert_eq!(vp.offset(), last_repeat(&old));
     }
 
     mod property_tests {

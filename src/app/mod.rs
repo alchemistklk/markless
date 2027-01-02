@@ -8,8 +8,12 @@
 
 mod effects;
 mod event_loop;
+mod figure;
+#[cfg(test)]
+mod figure_tests;
 mod input;
 mod model;
+mod progressive;
 mod update;
 
 pub use model::{Model, ToastLevel};

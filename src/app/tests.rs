@@ -1116,6 +1116,20 @@ fn test_follow_link_at_column_picks_correct_link_on_same_line() {
 }
 
 #[test]
+fn repeated_link_labels_use_their_own_columns() {
+    let md = "同名 [同名](#first)[同名](#second) 同名";
+    let doc = Document::parse_with_layout(md, 80).unwrap();
+    let model = Model::new(PathBuf::from("test.md"), doc, (80, 10));
+    let line = model.document.links()[0].line;
+    let target = |col| App::link_at_column(&model, line, col).map(|link| link.url);
+    assert_eq!(target(0), None);
+    assert_eq!(target(8).as_deref(), Some("#first"));
+    assert_eq!(target(9).as_deref(), Some("#second"));
+    assert_eq!(target(12).as_deref(), Some("#second"));
+    assert_eq!(target(14), None);
+}
+
+#[test]
 fn test_wrapped_link_is_clickable_on_both_lines() {
     // A link whose text wraps to a second line should be clickable on both lines.
     let md = "Go [click here for more details](https://example.com) now.";

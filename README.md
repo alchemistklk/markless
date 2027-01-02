@@ -24,6 +24,9 @@ Omit `MARKLESS_READER=1` to use the standard viewer.
 
 ### Text layout
 
+The reader centers prose in a column up to 96 terminal cells wide. Resize
+the pane to reflow the text. A wide character can occupy two cells.
+
 - Display math supports fractions, scripts, matrices, labeled braces and
   simple aligned equations. Inline math stays in the paragraph.
 - Mermaid flowcharts, sequence, state, class, ER and pie diagrams use text.
@@ -37,15 +40,32 @@ On macOS, one example is JetBrainsMono Nerd Font Mono with PingFang SC at 11 pt.
 
 ### Images and static HTML
 
-Ordinary images and static HTML use a separate graphics path.
-In reader mode, fenced HTML, standalone HTML pages and linked local HTML
-files render as static graphics. Press **v** to toggle selectable source.
-A short-lived invocation of this same binary handles layout with Blitz and
-CPU painting with Vello. No webview or background service is needed.
-Inline CSS, SVG and embedded base64 PNG/JPEG/WebP images are supported.
-Scripts, network requests, external stylesheets and media playback are
-disabled. Unsupported layouts and oversized pages can fall back to source.
-The reader limits each HTML render to 512 KiB of input and 8 million pixels.
+Images keep their aspect ratio and fit within 88 columns and 24 rows.
+The reader also limits image height to 40% of the visible pane, with a
+minimum of one row. In Rex, Markdown documents containing only supported local
+or embedded PNG, JPEG and WebP images use the article background worker.
+Other Markdown image formats and protocols can still decode synchronously.
+
+Standalone HTML articles with images, links or a main section use native
+text, headings, tables and links. Press **o** to review
+visible links and **v** to switch to the source. The article reader supports
+up to 64 MiB of HTML. It measures images before layout and decodes one at a
+time, starting with visible items. It retains only the viewport and half a
+screen on each side. Embedded and document-relative PNG, JPEG and WebP files
+are supported up to 16 MiB and 8 million pixels each. Relative images must
+stay within the document directory. Broken images leave the text readable.
+
+A thin bar marks each caption below its image. Markdown uses the image’s
+alt text. An HTML figure caption takes precedence over the image title
+and alternative text. Unlabeled covers have no caption.
+The reader rechecks the terminal's reported pixel dimensions after a split
+or font change to keep the reserved rows aligned with the displayed image.
+
+Short styled HTML fragments still use Blitz and Vello for a static graphic.
+This path supports inline CSS, SVG and embedded PNG/JPEG/WebP images and
+limits a render to 512 KiB of input and 8 million output pixels. Neither
+mode runs scripts, plays media or automatically fetches network resources.
+Article mode does not reproduce CSS styling or interactive controls.
 
 For HTML on macOS, the reader looks for the regular mono face in `~/Library/Fonts`
 and resolves PingFang SC with Homebrew's `fc-match` when available, with
@@ -55,11 +75,19 @@ Hiragino Sans GB as fallback. To point to other local files, set
 
 ### Navigation
 
+Press **/** to search text, including captions, and **Enter** to jump to
+the next match. Drag in either direction to copy text. Selecting either
+half of a wide character copies the whole character. The caption bar stays
+out of search results and copied text.
+
 Press **m** to toggle terminal selection, **Esc** to return from a linked
 document and **?** for help. For a generated Markdown file in a cache, set
 `MARKLESS_SOURCE_DIR` to the original directory to resolve relative links.
 Replacing the watched file with new content returns to the top.
 An unchanged refresh keeps the current scroll position.
+
+See [Reader rendering](docs/reader-rendering.md) for layout details and
+checks you can run in Rex.
 
 ## Standard viewer screenshots
 

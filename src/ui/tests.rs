@@ -1244,3 +1244,133 @@ fn test_editor_renders_tab_mid_line_to_tab_stop() {
         "Tab mid-line should expand to next tab stop, got: '{first_row}'"
     );
 }
+
+#[test]
+fn kitty_scroll_erases_old_pixels_when_the_next_image_is_narrower() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui_image::picker::ProtocolType;
+    // The wide cover fills its slot, but the next picture is height-limited.
+    // Replay actual terminal writes: a Kitty anchor can cover fewer cells
+    // than the available rectangle, and the terminal retains omitted cells.
+    let area = Rect::new(0, 0, 214, 4);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut picker = Picker::halfblocks();
+    picker.set_protocol_type(ProtocolType::Kitty);
+    let doc = Document::parse_with_image_heights(
+        "![](image.png)\n\n正文",
+        &std::collections::HashMap::from([("image.png".to_owned(), 4)]),
+    )
+    .unwrap();
+    let mut model = Model::new(PathBuf::new(), doc, (area.width, area.height));
+    let mut previous = Buffer::empty(area);
+    let mut pixels = vec![false; usize::from(area.width)];
+    for cols in [208_u16, 194, 0, 194, 208, 0] {
+        model.image_protocols.clear();
+        if cols != 0 {
+            let image = image::DynamicImage::new_rgba8(u32::from(cols) * 10, 80);
+            model.image_protocols.insert(
+                "image.png".into(),
+                (picker.new_resize_protocol(image), 208, 4),
+            );
+        }
+        let frame = terminal
+            .draw(|f| {
+                if cols == 0 {
+                    f.buffer_mut()
+                        .set_string(0, 0, "text", ratatui::style::Style::default());
+                }
+                images::render_images(&mut model, f, area);
+            })
+            .unwrap();
+        replay_kitty_row(&previous, frame.buffer, &mut pixels);
+        let begin = usize::from((area.width - cols) / 2);
+        let expected = begin..begin + usize::from(cols);
+        let stale: Vec<_> = pixels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &pixel)| (pixel != expected.contains(&i)).then_some(i))
+            .collect();
+        assert!(stale.is_empty(), "width {cols}, wrong cells {stale:?}");
+        previous = frame.buffer.clone();
+    }
+}
+
+fn replay_kitty_row(
+    previous: &ratatui::buffer::Buffer,
+    current: &ratatui::buffer::Buffer,
+    pixels: &mut [bool],
+) {
+    for (x, y, cell) in previous.diff_iter(current) {
+        if y != 0 {
+            continue;
+        }
+        let count = cell.symbol().matches('\u{10eeee}').count();
+        let start = usize::from(x);
+        pixels[start..start + count.max(1)].fill(count > 0);
+    }
+}
+
+#[test]
+fn kitty_scroll_between_cached_images_and_selected_text_repaints_the_row() {
+    use crate::app::{Message, update};
+    use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+    use ratatui_image::picker::ProtocolType;
+
+    let area = Rect::new(0, 0, 80, 5);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let doc = Document::parse_with_image_heights(
+        "![](wide.png)\n\n![](narrow.png)\n\nselected text\n\nmore\n\nend\n\ntail",
+        &std::collections::HashMap::from([("wide.png".into(), 4), ("narrow.png".into(), 4)]),
+    )
+    .unwrap();
+    let wide = doc.images()[0].line_range.start;
+    let narrow = doc.images()[1].line_range.start;
+    let text = (0..doc.line_count())
+        .find(|&i| doc.line_at(i).unwrap().content() == "selected text")
+        .unwrap();
+    let mut model = Model::new(PathBuf::new(), doc, (area.width, area.height));
+    model = update(model, Message::StartSelectionAt(text, 0));
+    model = update(model, Message::EndSelectionAt(text, 7));
+    let mut picker = Picker::halfblocks();
+    picker.set_protocol_type(ProtocolType::Kitty);
+    for (src, width) in [("wide.png", 760), ("narrow.png", 400)] {
+        let image = image::DynamicImage::new_rgba8(width, 80);
+        model
+            .image_protocols
+            .insert(src.into(), (picker.new_resize_protocol(image), 76, 4));
+    }
+
+    let column = reading_area(area);
+    let left = column.x + DOCUMENT_LEFT_PADDING;
+    let mut previous = Buffer::empty(area);
+    let mut pixels = vec![false; usize::from(area.width)];
+    for (line, cols) in [
+        (wide, 76),
+        (narrow + 1, 40),
+        (text, 0),
+        (wide + 1, 76),
+        (narrow, 40),
+        (text, 0),
+    ] {
+        model.viewport.go_to_line(line);
+        let frame = terminal.draw(|f| render(&mut model, f)).unwrap();
+        replay_kitty_row(&previous, frame.buffer, &mut pixels);
+        let start = left + (column.width - DOCUMENT_LEFT_PADDING - cols) / 2;
+        for x in 0..area.width {
+            assert_eq!(
+                pixels[usize::from(x)],
+                (start..start + cols).contains(&x),
+                "line {line}, column {x}"
+            );
+        }
+        previous = frame.buffer.clone();
+        if line == text {
+            let screen = terminal.backend().buffer();
+            for (x, c) in (left..).zip("selected text".chars()) {
+                assert_eq!(screen[(x, 0)].symbol(), c.to_string());
+                assert_eq!(screen[(x, 0)].bg == Color::DarkGray, x < left + 8);
+            }
+        }
+    }
+}

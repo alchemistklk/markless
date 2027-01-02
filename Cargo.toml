@@ -76,6 +76,7 @@ unicode-segmentation = "1"
 percent-encoding = "2"
 regex = "1"
 ropey = "1.6.1"
+scraper = { version = "0.24", default-features = false }
 
 # Unix-only: O_NONBLOCK constant for /dev/tty (see src/term_query.rs).
 [target.'cfg(unix)'.dependencies]

@@ -31,8 +31,13 @@ fn line_style(line_type: &LineType, reader: bool) -> Style {
                         _ => Modifier::ITALIC,
                     })
             }
-            LineType::BlockQuote => Style::default()
-                .fg(Color::DarkGray)
+            LineType::BlockQuote => Style::default().add_modifier(Modifier::ITALIC),
+            LineType::Caption => Style::default()
+                .fg(if crate::highlight::is_light_background() {
+                    Color::Black
+                } else {
+                    Color::Gray
+                })
                 .add_modifier(Modifier::ITALIC),
             LineType::HorizontalRule => Style::default().fg(Color::DarkGray),
             LineType::Image | LineType::Math => Style::default().fg(Color::Green),
@@ -98,6 +103,14 @@ fn line_style(line_type: &LineType, reader: bool) -> Style {
                 Color::Indexed(24)
             } else {
                 Color::Blue
+            })
+            .add_modifier(Modifier::ITALIC),
+
+        LineType::Caption => Style::default()
+            .fg(if light_bg {
+                Color::Indexed(240)
+            } else {
+                Color::Indexed(250)
             })
             .add_modifier(Modifier::ITALIC),
 
@@ -170,10 +183,10 @@ fn inline_style(base: Style, inline: InlineStyle, reader: bool) -> Style {
                 style = style.fg(Color::DarkGray);
             } else if inline.link {
                 style = style.fg(READER_LINK);
-            } else if inline.code || inline.math {
+            } else if inline.code {
+                style = style.fg(Color::Magenta);
+            } else if inline.math {
                 style = style.fg(Color::Green);
-            } else if inline.strong && base.fg != Some(READER_HEADING) {
-                style = style.fg(Color::Yellow);
             }
         }
         return style;
@@ -410,6 +423,36 @@ mod tests {
     }
 
     #[test]
+    fn captions_and_quotes_keep_readable_text_and_inherit_emphasis() {
+        for reader in [false, true] {
+            let caption = line_style(&LineType::Caption, reader);
+            assert_eq!(caption.add_modifier, Modifier::ITALIC);
+            if reader {
+                assert!(matches!(caption.fg, Some(Color::Gray | Color::Black)));
+            } else {
+                assert!(matches!(caption.fg, Some(Color::Indexed(240 | 250))));
+            }
+        }
+
+        let quote = line_style(&LineType::BlockQuote, true);
+        assert_eq!(quote, Style::default().add_modifier(Modifier::ITALIC));
+        let strong = InlineStyle {
+            strong: true,
+            ..Default::default()
+        };
+        for base in [
+            quote,
+            line_style(&LineType::Caption, true),
+            line_style(&LineType::Heading(2), true),
+        ] {
+            assert_eq!(
+                inline_style(base, strong, true),
+                base.add_modifier(Modifier::BOLD)
+            );
+        }
+    }
+
+    #[test]
     fn reader_preserves_explicit_colors_and_distinguishes_inline_roles() {
         let strong = InlineStyle {
             strong: true,
@@ -424,8 +467,11 @@ mod tests {
             ..strong
         };
         let base = Style::default();
-        assert_eq!(inline_style(base, strong, true).fg, Some(Color::Yellow));
-        assert_eq!(inline_style(base, code, true).fg, Some(Color::Green));
+        assert_eq!(
+            inline_style(base, strong, true),
+            base.add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(inline_style(base, code, true).fg, Some(Color::Magenta));
         assert_eq!(inline_style(base, link, true).fg, Some(Color::LightBlue));
         let code_link = InlineStyle { code: true, ..link };
         assert_eq!(
@@ -456,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_h1_is_underlined() {
-        let style = style_for_line_type(&LineType::Heading(1));
+        let style = line_style(&LineType::Heading(1), false);
         assert!(style.add_modifier.contains(Modifier::UNDERLINED));
     }
 

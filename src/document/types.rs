@@ -62,6 +62,7 @@ pub struct Document {
     math_sources: HashMap<String, String>,
     /// Optional hex data for lazy binary file rendering
     hex_data: Option<HexData>,
+    pub(crate) article: Option<std::sync::Arc<super::article::Article>>,
 }
 
 impl Document {
@@ -78,6 +79,7 @@ impl Document {
             html_sources: HashMap::new(),
             mermaid_sources: HashMap::new(),
             math_sources: HashMap::new(),
+            article: None,
             hex_data: None,
         }
     }
@@ -102,6 +104,7 @@ impl Document {
             html_sources: HashMap::new(),
             mermaid_sources: HashMap::new(),
             math_sources: HashMap::new(),
+            article: None,
             hex_data: None,
         }
     }
@@ -119,6 +122,7 @@ impl Document {
             html_sources: result.html_sources,
             mermaid_sources: result.mermaid_sources,
             math_sources: result.math_sources,
+            article: None,
             hex_data: None,
         }
     }
@@ -163,6 +167,7 @@ impl Document {
             html_sources: HashMap::new(),
             mermaid_sources: HashMap::new(),
             math_sources: HashMap::new(),
+            article: None,
             hex_data: Some(HexData {
                 bytes,
                 header_line_count,
@@ -270,9 +275,48 @@ impl Document {
         }
     }
 
+    pub(super) fn attach_article(
+        &mut self,
+        article: &std::sync::Arc<super::article::Article>,
+        ids: &[Option<String>],
+        targets: &[String],
+        heights: &HashMap<String, usize>,
+    ) {
+        for (heading, id) in self.headings.iter_mut().zip(ids) {
+            heading.id.clone_from(id);
+        }
+        // A synthetic image key is never useful as a caption or a link.
+        for image in &self.images {
+            if let Some(line) = self.lines.get_mut(image.line_range.start) {
+                let label = if heights.get(&image.src).is_some_and(|&rows| rows > 0) {
+                    "加载图片…"
+                } else {
+                    "[图片]"
+                };
+                *line = RenderedLine::new(label.into(), LineType::Image);
+            }
+        }
+        // Only explicit hrefs are navigable. Image resource IDs stay internal.
+        self.links.retain_mut(|link| {
+            let Some(url) = link
+                .url
+                .strip_prefix("article-link:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|i| targets.get(i))
+            else {
+                return false;
+            };
+            link.url.clone_from(url);
+            true
+        });
+        self.article = Some(article.clone());
+    }
+
     /// Get the source text.
     pub fn source(&self) -> &str {
-        &self.source
+        self.article
+            .as_ref()
+            .map_or(&self.source, |article| &article.original)
     }
 
     /// Return the original (untruncated, undecorated) source line for a code
@@ -540,6 +584,8 @@ pub enum LineType {
     Table,
     /// Horizontal rule
     HorizontalRule,
+    /// A figure legend. Its decorative gutter belongs to the view only.
+    Caption,
     /// Image placeholder
     Image,
     /// Math block (display math fallback)

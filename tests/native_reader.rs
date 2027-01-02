@@ -51,6 +51,21 @@ fn native_article() {
         return;
     }
 
+    let heights = std::collections::HashMap::from([("plot.png".to_owned(), 3)]);
+    for md in [
+        "![示意图](plot.png)",
+        r#"<img src="plot.png" alt="示意图">"#,
+    ] {
+        let doc = Document::parse_with_image_heights(md, &heights).unwrap();
+        let image = &doc.images()[0];
+        assert_eq!(image.line_range.len(), 3);
+        assert_eq!(doc.links()[0].line, image.line_range.start);
+        assert_eq!(
+            doc.line_at(image.line_range.end).unwrap().content().trim(),
+            "示意图"
+        );
+    }
+
     let source = r"前文 $x^2$ 和正文。
 $$\frac{a}{b}$$
 中间

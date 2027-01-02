@@ -110,7 +110,7 @@ impl App {
             Message::SelectVisibleLink(index) => {
                 Self::follow_link_picker_index(model, *index);
             }
-            Message::EndSelection(_) => {
+            Message::EndSelection(_) | Message::EndSelectionAt(_, _) => {
                 Self::copy_selection(model);
                 model.clear_selection();
             }
@@ -163,18 +163,20 @@ impl App {
     fn open_visible_links(model: &mut Model) {
         let start = model.viewport.offset();
         let end = start + model.viewport.height() as usize;
-        let mut visible: Vec<_> = model
+        let visible: Vec<_> = model
             .document
             .links()
             .iter()
             .filter(|link| link.line >= start && link.line < end)
+            .take(9)
             .cloned()
             .collect();
-        visible.truncate(9);
 
         match visible.len() {
             0 => model.show_toast(ToastLevel::Info, "No visible links"),
-            1 => Self::follow_resolved_link(model, &visible[0].url),
+            1 if model.document.article.is_none() => {
+                Self::follow_resolved_link(model, &visible[0].url);
+            }
             _ => {
                 model.link_picker_items = visible;
                 model.show_toast(ToastLevel::Info, "Select link: 1-9 (Esc to cancel)");
@@ -219,6 +221,12 @@ impl App {
         else {
             return;
         };
+        if model.document.article.is_some()
+            || image.src.starts_with("html://")
+            || image.src.starts_with("data:")
+        {
+            return;
+        }
         let url = image.src.clone();
         model.link_picker_items.clear();
         Self::follow_resolved_link(model, &url);
@@ -672,7 +680,14 @@ fn resolve_local_file_link(model: &Model, url: &str) -> Option<(PathBuf, Option<
             .source_dir
             .as_ref()
             .filter(|_| model.reader_root.as_ref() == Some(&model.file_path));
-        source_dir.unwrap_or(&model.base_dir).join(path)
+        model
+            .document
+            .article
+            .as_ref()
+            .map(|article| &article.base)
+            .or(source_dir)
+            .unwrap_or(&model.base_dir)
+            .join(path)
     };
 
     let anchor = anchor.map(|s| {

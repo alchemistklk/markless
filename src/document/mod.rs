@@ -5,6 +5,7 @@
 //! - Extracting document structure (headings, links, images)
 //! - Rendering to styled lines for display
 
+pub(crate) mod article;
 mod parser;
 mod types;
 
@@ -283,6 +284,11 @@ pub fn prepare_document_from_bytes_with_widths(
             Ok(s) => prepare_content(file_path, s),
             Err(e) => prepare_content(file_path, e.to_string()),
         };
+        if crate::reader_mode()
+            && let Some(article) = article::Article::parse(file_path, &content)
+        {
+            return article.layout(wrap_width, max_width, &std::collections::HashMap::new());
+        }
         return Document::parse_with_widths(&content, wrap_width, max_width)
             .unwrap_or_else(|_| Document::empty());
     }

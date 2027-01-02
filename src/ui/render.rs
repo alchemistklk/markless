@@ -1,6 +1,7 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::Model;
 use crate::document::LineType;
@@ -16,16 +17,16 @@ pub const EDITOR_TAB_WIDTH: usize = 4;
 pub fn expand_tabs(text: &str, start_col: usize) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut col = start_col;
-    for c in text.chars() {
-        if c == '\t' {
+    for grapheme in text.graphemes(true) {
+        if grapheme == "\t" {
             let n = EDITOR_TAB_WIDTH - (col % EDITOR_TAB_WIDTH);
             for _ in 0..n {
                 out.push(' ');
             }
             col += n;
         } else {
-            out.push(c);
-            col += UnicodeWidthChar::width(c).unwrap_or(0);
+            out.push_str(grapheme);
+            col += grapheme.width();
         }
     }
     (out, col)
@@ -34,6 +35,29 @@ pub fn expand_tabs(text: &str, start_col: usize) -> (String, usize) {
 /// Visual column reached after rendering `text` starting from `start_col`.
 pub fn visual_col_after(text: &str, start_col: usize) -> usize {
     expand_tabs(text, start_col).1
+}
+
+// A byte offset inside a cluster highlights the whole grapheme.
+fn split_editor_cursor(line: &str, byte: usize) -> (&str, &str, &str) {
+    for (start, grapheme) in line.grapheme_indices(true) {
+        let end = start + grapheme.len();
+        if byte < end {
+            return (&line[..start], grapheme, &line[end..]);
+        }
+    }
+    (line, " ", "")
+}
+
+#[test]
+fn editor_cursor_and_tab_stops_preserve_graphemes() {
+    let line = "e\u{301}👩‍💻\tx";
+    assert_eq!(split_editor_cursor(line, 1), ("", "e\u{301}", "👩‍💻\tx"));
+    for byte in "e\u{301}".len().."e\u{301}👩‍💻".len() {
+        assert_eq!(split_editor_cursor(line, byte), ("e\u{301}", "👩‍💻", "\tx"));
+    }
+    assert_eq!(split_editor_cursor(line, line.len()), (line, " ", ""));
+    assert_eq!(expand_tabs(line, 0), ("e\u{301}👩‍💻 x".to_owned(), 5));
+    assert_eq!(visual_col_after("\tx", 3), 5);
 }
 
 use super::{
@@ -59,7 +83,10 @@ pub fn document_content_width(total_width: u16, toc_visible: bool) -> u16 {
     } else {
         total_width
     };
-    doc_width.saturating_sub(DOCUMENT_LEFT_PADDING).max(1)
+    super::reading_area(Rect::new(0, 0, doc_width, 1))
+        .width
+        .saturating_sub(DOCUMENT_LEFT_PADDING)
+        .max(1)
 }
 
 /// Render the complete UI.
@@ -240,61 +267,47 @@ fn render_document(model: &mut Model, frame: &mut Frame, area: Rect) {
     let visible_lines = model
         .document
         .visible_lines(model.viewport.offset(), model.viewport.height() as usize);
-    let selection = model.selection_range();
-
-    // Build text content
-    let mut content: Vec<Line> = Vec::new();
+    let mut content = Vec::with_capacity(visible_lines.len());
     for (idx, line) in visible_lines.iter().enumerate() {
         let line_idx = model.viewport.offset() + idx;
-        let selected = selection
-            .as_ref()
-            .is_some_and(|range| range.contains(&line_idx));
         let line_style = super::style::style_for_line_type(line.line_type());
-        if let Some(spans) = line.spans() {
-            let mut styled_spans = spans
-                .iter()
-                .map(|span| {
-                    Span::styled(
-                        span.text().to_string(),
-                        super::style::style_for_inline(line_style, span.style()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if let Some(query) = model
-                .search_query
-                .as_deref()
-                .filter(|q| q.chars().count() >= 3)
-            {
-                styled_spans = highlight_spans(&styled_spans, query);
-            }
-            if selected {
-                styled_spans = apply_selection_bg(styled_spans, Color::DarkGray);
-            }
-            content.push(Line::from(styled_spans));
-        } else {
-            let mut styled_spans = vec![Span::styled(line.content().to_string(), line_style)];
-            if let Some(query) = model
-                .search_query
-                .as_deref()
-                .filter(|q| q.chars().count() >= 3)
-            {
-                styled_spans = highlight_spans(&styled_spans, query);
-            }
-            if selected {
-                styled_spans = apply_selection_bg(styled_spans, Color::DarkGray);
-            }
-            content.push(Line::from(styled_spans));
+        let mut styled = line.spans().map_or_else(
+            || vec![Span::styled(line.content().to_owned(), line_style)],
+            |spans| {
+                spans
+                    .iter()
+                    .map(|span| {
+                        Span::styled(
+                            span.text().to_owned(),
+                            super::style::style_for_inline(line_style, span.style()),
+                        )
+                    })
+                    .collect()
+            },
+        );
+        if let Some(query) = model.search_query.as_deref().filter(|q| {
+            !q.trim().is_empty() && (q.chars().count() >= 3 || model.search_match_count() > 0)
+        }) {
+            styled = highlight_spans(&styled, query);
         }
+        if let Some(cols) = model.selected_columns(line_idx) {
+            styled = super::selection::highlight(styled, cols);
+        }
+        if *line.line_type() == LineType::Caption {
+            styled.insert(0, Span::styled("▏ ", Style::default().fg(Color::Blue)));
+        }
+        content.push(Line::from(styled));
     }
 
+    let column = super::reading_area(doc_outer_area);
     let doc_block = Block::default()
         .borders(Borders::NONE)
         .padding(Padding::left(DOCUMENT_LEFT_PADDING));
-    let doc_area = doc_block.inner(doc_outer_area);
+    let doc_area = doc_block.inner(column);
     let doc = Paragraph::new(content).block(doc_block);
     // Clear doc area first so placeholder/image background styles from previous frames do not leak.
     frame.render_widget(Clear, doc_outer_area);
-    frame.render_widget(doc, doc_outer_area);
+    frame.render_widget(doc, column);
 
     if model.images_enabled {
         images::render_images(model, frame, doc_area);
@@ -352,20 +365,7 @@ fn render_editor(model: &Model, frame: &mut Frame, area: Rect) {
         let mut spans = vec![Span::styled(line_num, Style::default().fg(Color::DarkGray))];
 
         if line_idx == cursor.line {
-            // Split line at cursor position for cursor rendering.
-            // Snap col to a valid char boundary to avoid panics on multibyte text.
-            let mut col = cursor.col.min(line_text.len());
-            while col > 0 && !line_text.is_char_boundary(col) {
-                col -= 1;
-            }
-            let before = line_text.get(..col).unwrap_or("");
-            let cursor_char_str = line_text
-                .get(col..)
-                .and_then(|s| s.chars().next())
-                .map_or_else(|| " ".to_string(), |c| c.to_string());
-            let after_offset = col + cursor_char_str.len();
-            let after = line_text.get(after_offset..).unwrap_or("");
-
+            let (before, cursor_grapheme, after) = split_editor_cursor(&line_text, cursor.col);
             let cursor_style = Style::default().bg(Color::White).fg(Color::Black);
 
             let (before_expanded, mut vcol) = expand_tabs(before, 0);
@@ -373,7 +373,7 @@ fn render_editor(model: &Model, frame: &mut Frame, area: Rect) {
                 spans.push(Span::raw(before_expanded));
             }
 
-            if cursor_char_str == "\t" {
+            if cursor_grapheme == "\t" {
                 // Tab under cursor: highlight one cell at the tab's start,
                 // fill the remainder of the tab stop with plain spaces.
                 let n = EDITOR_TAB_WIDTH - (vcol % EDITOR_TAB_WIDTH);
@@ -383,8 +383,8 @@ fn render_editor(model: &Model, frame: &mut Frame, area: Rect) {
                 }
                 vcol += n;
             } else {
-                let w = UnicodeWidthStr::width(cursor_char_str.as_str()).max(1);
-                spans.push(Span::styled(cursor_char_str, cursor_style));
+                let w = cursor_grapheme.width();
+                spans.push(Span::styled(cursor_grapheme.to_owned(), cursor_style));
                 vcol += w;
             }
 
@@ -463,45 +463,82 @@ fn highlight_spans(spans: &[Span<'_>], query: &str) -> Vec<Span<'static>> {
             .map(|s| Span::styled(s.content.to_string(), s.style))
             .collect();
     }
-    let needle_lower = needle.to_ascii_lowercase();
-    let mut out = Vec::new();
+    // Match the same lowercased line as search, including across inline styles.
+    let line: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let lower = line.to_lowercase();
+    let needle = needle.to_lowercase();
+    let mut matches = lower.match_indices(&needle).peekable();
+    let mut offset = 0;
+    let mut out = Vec::with_capacity(spans.len());
 
     for span in spans {
-        let text = span.content.to_string();
-        let text_lower = text.to_ascii_lowercase();
-        let mut cursor = 0usize;
-
-        while let Some(rel_idx) = text_lower[cursor..].find(&needle_lower) {
-            let start = cursor + rel_idx;
-            let end = start + needle_lower.len();
-
-            if start > cursor {
-                out.push(Span::styled(text[cursor..start].to_string(), span.style));
+        let text = span.content.as_ref();
+        let mut start = 0;
+        let mut style = span.style;
+        for (idx, grapheme) in text.grapheme_indices(true) {
+            while matches
+                .peek()
+                .is_some_and(|(pos, m)| pos + m.len() <= offset)
+            {
+                matches.next();
             }
-            out.push(Span::styled(
-                text[start..end].to_string(),
-                span.style.bg(Color::Yellow).fg(Color::Black),
-            ));
-            cursor = end;
+            if matches.peek().is_none() && style == span.style {
+                break;
+            }
+            // Lowercasing can expand İ or shrink K. Only slice at original boundaries.
+            offset += grapheme
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let next = if matches.peek().is_some_and(|(pos, _)| *pos < offset) {
+                span.style.bg(Color::Yellow).fg(Color::Black)
+            } else {
+                span.style
+            };
+            if next != style {
+                if start < idx {
+                    out.push(Span::styled(text[start..idx].to_owned(), style));
+                }
+                style = next;
+                start = idx;
+            }
         }
-
-        if cursor < text.len() {
-            out.push(Span::styled(text[cursor..].to_string(), span.style));
+        if start < text.len() {
+            out.push(Span::styled(text[start..].to_owned(), style));
         }
     }
-
     out
 }
 
-fn apply_selection_bg(spans: Vec<Span<'static>>, bg: Color) -> Vec<Span<'static>> {
-    spans
-        .into_iter()
-        .map(|span| {
-            let mut style = span.style;
-            if style.bg.is_none() || style.bg == Some(Color::Reset) {
-                style = style.bg(bg);
-            }
-            Span::styled(span.content.to_string(), style)
-        })
-        .collect()
+#[test]
+fn search_highlights_across_styles_after_unicode_case_changes() {
+    let bold = Style::default().fg(Color::Blue).bold();
+    let italic = Style::default().italic();
+    let spans = [Span::styled("İ中K", bold), Span::styled("文尾", italic)];
+    assert_eq!(
+        highlight_spans(&spans, "中k文"),
+        vec![
+            Span::styled("İ", bold),
+            Span::styled("中K", bold.bg(Color::Yellow).fg(Color::Black)),
+            Span::styled("文", italic.bg(Color::Yellow).fg(Color::Black)),
+            Span::styled("尾", italic),
+        ]
+    );
+}
+
+#[test]
+fn search_highlights_whole_graphemes_for_partial_matches() {
+    let spans = [Span::raw("aİ中i\u{301}!")];
+    let hit = Style::default().bg(Color::Yellow).fg(Color::Black);
+    assert_eq!(
+        highlight_spans(&spans, "i"),
+        vec![
+            Span::raw("a"),
+            Span::styled("İ", hit),
+            Span::raw("中"),
+            Span::styled("i\u{301}", hit),
+            Span::raw("!"),
+        ]
+    );
 }

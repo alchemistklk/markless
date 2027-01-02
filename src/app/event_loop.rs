@@ -97,6 +97,15 @@ pub(super) const fn select_poll_ms(needs_render: bool, has_pending_debouncer: bo
     }
 }
 
+const BATCH_BUDGET: Duration = Duration::from_millis(12);
+const ESCAPE_POLL: Duration = Duration::from_millis(select_poll_ms(true, false));
+
+// Count raw events, including ignored mouse motion and queued resizes.
+// Leave room for a complete poll so split escape sequences stay intact.
+fn can_poll_again(events: u32, elapsed: Duration) -> bool {
+    events < 64 && BATCH_BUDGET.saturating_sub(elapsed) >= ESCAPE_POLL
+}
+
 impl App {
     /// Run the main event loop.
     ///
@@ -210,13 +219,15 @@ impl App {
         // Reparse with mermaid-as-images now that the picker is configured.
         // The initial parse used mermaid_as_images=false (before the picker
         // was available), so mermaid blocks are still code blocks.
-        if model.should_render_mermaid_as_images() {
+        if model.should_render_mermaid_as_images() || model.document.article.is_some() {
             model.reflow_layout();
         }
 
         // Pre-load images from the document
         let images_scope = crate::perf::scope("app.load_nearby_images.initial");
-        model.load_nearby_images();
+        if model.document.article.is_none() {
+            model.load_nearby_images();
+        }
         drop(images_scope);
         model.ensure_hex_overscan();
         model.ensure_highlight_overscan();
@@ -384,65 +395,57 @@ impl App {
                 needs_render = true;
             }
 
-            model.set_resize_pending(resize_debouncer.is_pending());
-
-            // Handle events
             let poll_ms = select_poll_ms(
                 needs_render,
-                resize_debouncer.is_pending() || browse_debouncer.is_pending(),
+                resize_debouncer.is_pending()
+                    || browse_debouncer.is_pending()
+                    || model.progressive.pending,
             );
             if event::poll(Duration::from_millis(poll_ms))? {
-                // Refresh timestamp after poll wait so debouncers use accurate times.
-                let event_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let msg =
-                    Self::handle_event(&event::read()?, model, event_ms, &mut resize_debouncer);
-                if let Some(msg) = msg {
-                    crate::perf::log_event(
-                        "event.message",
-                        format!("frame={frame_idx} msg={msg:?}"),
-                    );
-                    let side_msg = msg.clone();
-                    *model = update(std::mem::take(model), msg);
-                    Self::handle_message_side_effects(model, &mut file_watcher, &side_msg);
-                    Self::update_browse_debouncer(
-                        model,
-                        &side_msg,
-                        event_ms,
-                        &mut browse_debouncer,
-                    );
-                    needs_render = true;
-                }
-
-                // Coalesce key repeat bursts into a single render. The 5ms
-                // timeout (rather than 0) gives split escape sequences time
-                // to reassemble — see `select_poll_ms` for details.
-                let mut drained = 0_u32;
-                while event::poll(Duration::from_millis(5))? {
-                    let drain_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let msg =
-                        Self::handle_event(&event::read()?, model, drain_ms, &mut resize_debouncer);
-                    if let Some(msg) = msg {
-                        drained += 1;
-                        let side_msg = msg.clone();
-                        *model = update(std::mem::take(model), msg);
-                        Self::handle_message_side_effects(model, &mut file_watcher, &side_msg);
-                        Self::update_browse_debouncer(
-                            model,
-                            &side_msg,
-                            drain_ms,
-                            &mut browse_debouncer,
-                        );
+                let batch_start = Instant::now();
+                let mut events = 0;
+                loop {
+                    let event = event::read()?;
+                    events += 1;
+                    let event_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if let Some(msg) =
+                        Self::handle_event(&event, model, event_ms, &mut resize_debouncer)
+                    {
+                        if events == 1 {
+                            crate::perf::log_event(
+                                "event.message",
+                                format!("frame={frame_idx} msg={msg:?}"),
+                            );
+                        }
+                        *model = update(std::mem::take(model), msg.clone());
+                        Self::handle_message_side_effects(model, &mut file_watcher, &msg);
+                        Self::update_browse_debouncer(model, &msg, event_ms, &mut browse_debouncer);
                         needs_render = true;
                     }
+                    if model.should_quit
+                        || !can_poll_again(events, batch_start.elapsed())
+                        || !event::poll(ESCAPE_POLL)?
+                    {
+                        break;
+                    }
                 }
-                if drained > 0 {
+                if events > 1 {
                     crate::perf::log_event(
                         "event.drain",
-                        format!("frame={frame_idx} drained={drained}"),
+                        format!("frame={frame_idx} drained={}", events - 1),
                     );
                 }
             }
 
+            if model.should_quit {
+                break;
+            }
+            model.set_resize_pending(resize_debouncer.is_pending());
+            // Input always takes precedence over a pending decode. On idle
+            // ticks, only draw when the image loader has work ready.
+            if !needs_render && model.progressive.pending {
+                needs_render = !model.progressive.waiting();
+            }
             if needs_render {
                 frame_idx += 1;
 
@@ -482,10 +485,6 @@ impl App {
                 );
                 needs_render = false;
             }
-
-            if model.should_quit {
-                break;
-            }
         }
         if mouse_capture_enabled {
             let _ = set_mouse_motion_tracking(false);
@@ -500,11 +499,12 @@ impl App {
 /// that would otherwise be reported as spurious key events.
 ///
 /// Each `poll` waits up to 20ms so late-arriving response bytes are caught
-/// too, but returns immediately when input is queued. The 256-event cap is a
-/// safety bound against runaway loops.
+/// too. Stop after two poll windows even if input keeps arriving.
 fn drain_stale_input() -> Result<u32> {
     let mut drained = 0_u32;
-    while drained < 256 && event::poll(Duration::from_millis(20))? {
+    let start = Instant::now();
+    let window = Duration::from_millis(20);
+    while drained < 256 && start.elapsed() <= window && event::poll(window)? {
         let _ = event::read()?;
         drained += 1;
     }
@@ -521,4 +521,21 @@ pub(super) fn set_mouse_motion_tracking(enable: bool) -> std::io::Result<()> {
         out.write_all(b"\x1b[?1003l\x1b[?1006l")?;
     }
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_budget_stops_a_fast_stream_at_the_count_limit() {
+        assert!(can_poll_again(63, Duration::ZERO));
+        assert!(!can_poll_again(64, Duration::ZERO));
+    }
+
+    #[test]
+    fn event_budget_reserves_time_for_a_full_escape_sequence_poll() {
+        assert!(can_poll_again(1, Duration::from_millis(7)));
+        assert!(!can_poll_again(1, Duration::from_millis(8)));
+    }
 }

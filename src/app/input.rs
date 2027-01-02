@@ -30,6 +30,16 @@ impl App {
     }
 
     pub(super) fn handle_mouse(mouse: MouseEvent, model: &Model) -> Option<Message> {
+        if matches!(mouse.kind, MouseEventKind::Moved)
+            && model.hovered_link_url.is_some()
+            && (model.help_visible
+                || model.link_picker_active()
+                || model.editor_mode
+                || (!model.toc_visible && !crate::reader_mode()))
+        {
+            return Some(Message::HoverLink(None));
+        }
+
         if model.help_visible {
             return match mouse.kind {
                 MouseEventKind::ScrollDown => Some(Message::HelpScrollDown(3)),
@@ -85,14 +95,18 @@ impl App {
                         .height()
                         .saturating_add(1)
                         .saturating_sub(footer_rows);
-                    let gutter_width = crate::ui::line_number_width(buf.line_count()) + 1;
-                    let clicked_line = model.editor_scroll_offset + mouse.row as usize;
-                    let clicked_col = (mouse.column as usize).saturating_sub(gutter_width as usize);
-                    if mouse.row < editor_area_height {
-                        Some(Message::EditorMoveTo(clicked_line, clicked_col))
-                    } else {
-                        None
+                    if mouse.row >= editor_area_height {
+                        return None;
                     }
+                    let gutter_width = crate::ui::line_number_width(buf.line_count()) + 1;
+                    let clicked_line = (model.editor_scroll_offset + usize::from(mouse.row))
+                        .min(buf.line_count().saturating_sub(1));
+                    let line = buf.line_at(clicked_line)?;
+                    let cell = usize::from(mouse.column.saturating_sub(gutter_width));
+                    Some(Message::EditorMoveTo(
+                        clicked_line,
+                        editor_byte_at_cell(&line, cell),
+                    ))
                 }
                 _ => None,
             };
@@ -101,9 +115,29 @@ impl App {
         let doc_area = document_mouse_area(model);
         let in_doc = point_in_rect(mouse.column, mouse.row, doc_area);
 
+        let reader = crate::reader_mode();
+        let column_at = |line: usize, clamp: bool| {
+            let mut left = doc_area.x.saturating_add(crate::ui::DOCUMENT_LEFT_PADDING);
+            if reader {
+                if matches!(
+                    model.document.line_at(line)?.line_type(),
+                    crate::document::LineType::Caption
+                ) {
+                    left = left.saturating_add(2);
+                }
+                if !clamp && (!in_doc || mouse.column < left) {
+                    return None;
+                }
+            }
+            Some(usize::from(mouse.column.saturating_sub(left)))
+        };
+
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if in_doc && let Some(line) = doc_line_for_row(model, doc_area, mouse.row, false) {
+                    if reader {
+                        return Some(Message::StartSelectionAt(line, column_at(line, false)?));
+                    }
                     return Some(Message::StartSelection(line));
                 }
             }
@@ -111,18 +145,23 @@ impl App {
                 if model.selection.is_some()
                     && let Some(line) = doc_line_for_row(model, doc_area, mouse.row, true)
                 {
+                    if reader {
+                        return Some(Message::UpdateSelectionAt(line, column_at(line, true)?));
+                    }
                     return Some(Message::UpdateSelection(line));
                 }
             }
             MouseEventKind::Up(MouseButton::Left) if model.selection.is_some() => {
                 if let Some(line) = doc_line_for_row(model, doc_area, mouse.row, true) {
                     if model.selection_dragging() {
+                        if reader {
+                            return Some(Message::EndSelectionAt(line, column_at(line, true)?));
+                        }
                         return Some(Message::EndSelection(line));
                     }
-                    let content_col = mouse
-                        .column
-                        .saturating_sub(doc_area.x + crate::ui::DOCUMENT_LEFT_PADDING)
-                        as usize;
+                    let Some(content_col) = column_at(line, false) else {
+                        return Some(Message::ClearSelection);
+                    };
                     if Self::link_at_column(model, line, content_col).is_some() {
                         return Some(Message::FollowLinkAtLine(line, Some(content_col)));
                     }
@@ -177,28 +216,31 @@ impl App {
                     }
                     MouseEventKind::ScrollDown => return Some(Message::TocScrollDown),
                     MouseEventKind::ScrollUp => return Some(Message::TocScrollUp),
-                    MouseEventKind::Moved => return Some(Message::HoverLink(None)),
+                    MouseEventKind::Moved => {
+                        return hover_change(reader, model.hovered_link_url.as_deref(), None);
+                    }
                     _ => {}
                 }
             }
+        }
 
-            if !model.selection_dragging()
-                && in_doc
-                && matches!(mouse.kind, MouseEventKind::Moved)
-                && let Some(line) = doc_line_for_row(model, doc_area, mouse.row, false)
-            {
-                let content_col = mouse
-                    .column
-                    .saturating_sub(doc_area.x + crate::ui::DOCUMENT_LEFT_PADDING)
-                    as usize;
-                let hovered = Self::link_at_column(model, line, content_col)
-                    .map(|link| link.url)
-                    .or_else(|| image_url_at_line(model, line));
-                return Some(Message::HoverLink(hovered));
-            }
-            if !model.selection_dragging() && matches!(mouse.kind, MouseEventKind::Moved) {
-                return Some(Message::HoverLink(None));
-            }
+        if (model.toc_visible || reader)
+            && !model.selection_dragging()
+            && matches!(mouse.kind, MouseEventKind::Moved)
+        {
+            // Unlike selection, hovering below the document must not snap to its last line.
+            let hovered = if in_doc {
+                let line = model.viewport.offset() + usize::from(mouse.row - doc_area.y);
+                column_at(line, false).and_then(|col| {
+                    Self::link_at_column(model, line, col)
+                        .map(|link| link.url)
+                        .filter(|url| visible_hover_url(url))
+                        .or_else(|| image_url_at_line(model, line))
+                })
+            } else {
+                None
+            };
+            return hover_change(reader, model.hovered_link_url.as_deref(), hovered);
         }
 
         if in_doc
@@ -206,10 +248,7 @@ impl App {
             && matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
             && let Some(line) = doc_line_for_row(model, doc_area, mouse.row, false)
         {
-            let content_col = mouse
-                .column
-                .saturating_sub(doc_area.x + crate::ui::DOCUMENT_LEFT_PADDING)
-                as usize;
+            let content_col = column_at(line, false)?;
             if Self::link_at_column(model, line, content_col).is_some() {
                 return Some(Message::FollowLinkAtLine(line, Some(content_col)));
             }
@@ -325,7 +364,9 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => return Some(Message::GoToBottom),
             KeyCode::Char('/') => return Some(Message::StartSearch),
             KeyCode::Char('v')
-                if crate::reader_mode() && !model.document.html_sources().is_empty() =>
+                if crate::reader_mode()
+                    && (model.document.article.is_some()
+                        || !model.document.html_sources().is_empty()) =>
             {
                 return Some(Message::ToggleHtml);
             }
@@ -444,40 +485,52 @@ impl App {
         line: usize,
         content_col: usize,
     ) -> Option<crate::document::LinkRef> {
-        let line_text = model.document.line_at(line)?.content();
-        let links_on_line: Vec<_> = model
+        let rendered = model.document.line_at(line)?;
+        let text = rendered.content();
+        // Wrapped continuations can be appended after later links. Match each
+        // reference to one unclaimed occurrence without assuming sorted lines.
+        let mut claimed = Vec::<std::ops::Range<usize>>::new();
+        let styled = rendered
+            .spans()
+            .filter(|spans| spans.iter().any(|span| span.style().link));
+        for link in model
             .document
             .links()
             .iter()
             .filter(|link| link.line == line)
-            .cloned()
-            .collect();
-        if links_on_line.is_empty() {
-            return None;
-        }
-        for link in links_on_line {
+        {
             if link.text.is_empty() {
                 continue;
             }
-            let mut search = 0usize;
-            while search < line_text.len() {
-                let Some(haystack) = line_text.get(search..) else {
-                    break;
-                };
-                let Some(rel) = haystack.find(&link.text) else {
-                    break;
-                };
-                let start_byte = search + rel;
-                let Some(prefix) = line_text.get(..start_byte) else {
-                    break;
-                };
-                let start_col = UnicodeWidthStr::width(prefix);
-                let end_col = start_col + UnicodeWidthStr::width(link.text.as_str());
-                if content_col >= start_col && content_col < end_col {
-                    return Some(link);
+            let Some(start) = text.match_indices(&link.text).find_map(|(start, label)| {
+                let end = start + label.len();
+                if claimed
+                    .iter()
+                    .any(|range| start < range.end && end > range.start)
+                {
+                    return None;
                 }
-                search = start_byte + link.text.len();
+                if let Some(spans) = styled {
+                    let mut offset = 0;
+                    for span in spans {
+                        offset += span.text().len();
+                        if start < offset {
+                            // Footnote markers are rendered as ordinary text.
+                            return (span.style().link != link.url.starts_with("footnote:"))
+                                .then_some(start);
+                        }
+                    }
+                }
+                Some(start)
+            }) else {
+                continue;
+            };
+            let end = start + link.text.len();
+            let start_col = UnicodeWidthStr::width(&text[..start]);
+            if content_col >= start_col && content_col < UnicodeWidthStr::width(&text[..end]) {
+                return Some(link.clone());
             }
+            claimed.push(start..end);
         }
         None
     }
@@ -498,6 +551,7 @@ fn document_mouse_area(model: &Model) -> Rect {
     } else {
         total_area
     };
+    let content_area = crate::ui::reading_area(content_area);
     let search_active = model.search_query.is_some();
     let toast_active = model.active_toast().is_some();
     let hover_active = model.hovered_link_url.is_some();
@@ -550,5 +604,91 @@ fn image_url_at_line(model: &Model, line: usize) -> Option<String> {
         .images()
         .iter()
         .find(|img| line >= img.line_range.start && line < img.line_range.end)
+        .filter(|img| visible_hover_url(&img.src))
         .map(|img| img.src.clone())
+}
+
+fn visible_hover_url(url: &str) -> bool {
+    let url = url.trim_start();
+    !["article://", "html://", "math://", "mermaid://", "data:"]
+        .iter()
+        .any(|prefix| {
+            url.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+}
+
+fn hover_change(reader: bool, current: Option<&str>, next: Option<String>) -> Option<Message> {
+    (!reader || current != next.as_deref()).then_some(Message::HoverLink(next))
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::{Message, hover_change, visible_hover_url};
+
+    #[test]
+    fn hover_hides_generated_sources_and_inline_data() {
+        for url in [
+            "article://1",
+            "html://2",
+            "math://3",
+            "mermaid://4",
+            "  DATA:image/png;base64,abc",
+        ] {
+            assert!(!visible_hover_url(url));
+        }
+        assert!(visible_hover_url("image.png"));
+        assert!(visible_hover_url("https://example.com/data:"));
+    }
+
+    #[test]
+    fn reader_hover_emits_changes_and_clears_once() {
+        let url = "https://example.com";
+        assert_eq!(hover_change(true, Some(url), Some(url.into())), None);
+        assert_eq!(
+            hover_change(true, Some(url), None),
+            Some(Message::HoverLink(None))
+        );
+        assert_eq!(hover_change(true, None, None), None);
+        assert_eq!(
+            hover_change(false, None, None),
+            Some(Message::HoverLink(None))
+        );
+    }
+}
+
+/// Every cell of a tab or wide grapheme targets its first byte in the editor.
+fn editor_byte_at_cell(line: &str, cell: usize) -> usize {
+    use crate::ui::EDITOR_TAB_WIDTH;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut col = 0;
+    for (byte, cluster) in line.grapheme_indices(true) {
+        col += if cluster == "\t" {
+            EDITOR_TAB_WIDTH - col % EDITOR_TAB_WIDTH
+        } else {
+            UnicodeWidthStr::width(cluster)
+        };
+        if cell < col {
+            return byte;
+        }
+    }
+    line.len()
+}
+
+#[cfg(test)]
+mod editor_click_tests {
+    use super::editor_byte_at_cell;
+
+    #[test]
+    fn clicks_snap_to_grapheme_starts_and_tab_stops() {
+        let line = "界\te\u{301}👩‍💻\tx";
+        let expected = ["界", "界", "\t", "\t", "e", "👩", "👩", "\tx", "x"];
+        for (cell, prefix) in expected.into_iter().enumerate() {
+            assert_eq!(editor_byte_at_cell(line, cell), line.find(prefix).unwrap());
+        }
+        assert_eq!(editor_byte_at_cell(line, 9), line.len());
+        assert_eq!(editor_byte_at_cell(line, 99), line.len());
+        assert_eq!(editor_byte_at_cell("", 0), 0);
+    }
 }

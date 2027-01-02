@@ -38,13 +38,49 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
         return;
     }
 
+    let overlay = if model.help_visible {
+        Some(super::overlays::help_rect(frame.area()))
+    } else if model.link_picker_active() {
+        Some(super::overlays::link_picker_rect(
+            frame.area(),
+            model.link_picker_items.len(),
+        ))
+    } else {
+        None
+    };
     for img_ref in model.document.images() {
         let Some((protocol, img_width, img_height)) = model.image_protocols.get_mut(&img_ref.src)
         else {
             continue;
         };
-        let img_width = *img_width;
-        let img_height = *img_height;
+        let source = if img_ref.src.starts_with("data:") {
+            "embedded"
+        } else {
+            &img_ref.src
+        };
+        // Inline image references can share a line with prose. Only paint
+        // reserved image rows, even while cached dimensions lag behind reflow.
+        if !model
+            .document
+            .line_at(img_ref.line_range.start)
+            .is_some_and(|line| matches!(line.line_type(), crate::document::LineType::Image))
+        {
+            continue;
+        }
+        let rows = u16::try_from(img_ref.line_range.len()).unwrap_or(u16::MAX);
+        let img_height = (*img_height).min(rows);
+        if img_height == 0 || *img_width == 0 || doc_area.width == 0 {
+            continue;
+        }
+        // Height-limited Kitty images can write fewer columns than their slot.
+        let kitty = matches!(protocol.protocol_type(), StatefulProtocolType::Kitty(_));
+        let (img_width, img_height) = if kitty {
+            let bounds = Rect::new(0, 0, (*img_width).min(doc_area.width), img_height);
+            let fitted = protocol.size_for(Resize::Scale(None), bounds);
+            (fitted.width, fitted.height)
+        } else {
+            (*img_width, img_height)
+        };
 
         // Terminal line indices fit in i32
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -57,10 +93,7 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
         }
         crate::perf::log_event(
             "render.image.visible",
-            format!(
-                "src={} img={}..{} img_size={}x{}",
-                img_ref.src, img_top, img_bottom, img_width, img_height
-            ),
+            format!("src={source} img={img_top}..{img_bottom} img_size={img_width}x{img_height}"),
         );
 
         // Calculate which rows of temp buffer are visible
@@ -80,7 +113,18 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
         // Center images that are narrower than the document area and
         // clear the full row width so placeholder text doesn't peek out.
         let x_offset = image_x_offset(doc_area.width, visible_cols, model.wrap_width);
-        if visible_cols < doc_area.width {
+        // A Kitty anchor writes a whole row. Omit only rows crossed by
+        // the popup, leaving the rest of the picture and other images intact.
+        let visible = Rect::new(doc_area.x + x_offset, dst_y, visible_cols, visible_rows);
+        let blocked = overlay
+            .filter(|popup| kitty && popup.intersects(visible))
+            .map_or(0..0, |popup| popup.top()..popup.bottom());
+        let first_row = if blocked.contains(&dst_y) {
+            blocked.end - dst_y
+        } else {
+            0
+        };
+        if visible_cols < doc_area.width || !blocked.is_empty() {
             let frame_buf = frame.buffer_mut();
             for row in 0..visible_rows {
                 let dst_row = dst_y + row;
@@ -92,6 +136,11 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
                     }
                 }
             }
+        }
+
+        if first_row >= visible_rows {
+            // Keep the upload pending until at least one anchor can be sent.
+            continue;
         }
 
         if matches!(protocol.protocol_type(), StatefulProtocolType::ITerm2(_)) {
@@ -116,8 +165,7 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
                 crate::perf::log_event(
                     "render.image.placeholder",
                     format!(
-                        "src={} y={} rows={} cols={} reason=active-scroll",
-                        img_ref.src, dst_y, visible_rows, visible_cols
+                        "src={source} y={dst_y} rows={visible_rows} cols={visible_cols} reason=active-scroll"
                     ),
                 );
                 continue;
@@ -142,8 +190,7 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
             crate::perf::log_event(
                 "render.image.direct",
                 format!(
-                    "src={} y={} rows={} cols={} src_start={} mode=iterm2-crop",
-                    img_ref.src, dst_y, visible_rows, visible_cols, src_start
+                    "src={source} y={dst_y} rows={visible_rows} cols={visible_cols} src_start={src_start} mode=iterm2-crop"
                 ),
             );
             continue;
@@ -163,6 +210,18 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
         };
         let image_widget = StatefulImage::default().resize(resize);
         image_widget.render(temp_area, &mut temp_buf, protocol);
+
+        // Kitty attaches the one-time upload to row zero. A jump can make
+        // a later row the first one ever copied to the terminal.
+        let first_src = src_start + first_row;
+        if first_src > 0
+            && kitty
+            && let Some((upload, _)) = temp_buf[(0, 0)].symbol().split_once("\x1b[s")
+            && !upload.is_empty()
+        {
+            let symbol = format!("{upload}{}", temp_buf[(0, first_src)].symbol());
+            temp_buf[(0, first_src)].set_symbol(&symbol);
+        }
 
         // Terminal.app and other non-truecolor terminals behave better with indexed colors
         // than repeated truecolor updates in halfblock mode.
@@ -189,6 +248,9 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
         for row in 0..visible_rows {
             let src_row = src_start + row;
             let dst_row = dst_y + row;
+            if blocked.contains(&dst_row) {
+                continue;
+            }
             if src_row < img_height && dst_row < frame_buf.area.height {
                 for col in 0..visible_cols {
                     let src_cell = &temp_buf[(col, src_row)];
@@ -208,8 +270,7 @@ pub fn render_images(model: &mut Model, frame: &mut Frame, doc_area: Rect) {
         crate::perf::log_event(
             "render.image.blit",
             format!(
-                "src={} src_start={} dst_y={} rows={} cols={}",
-                img_ref.src, src_start, dst_y, visible_rows, visible_cols
+                "src={source} src_start={src_start} dst_y={dst_y} rows={visible_rows} cols={visible_cols}"
             ),
         );
     }
@@ -223,4 +284,41 @@ fn rgb_to_xterm_256(r: u8, g: u8, b: u8) -> u8 {
     let gi = to_cube(g);
     let bi = to_cube(b);
     16 + (36 * ri) + (6 * gi) + bi
+}
+
+#[test]
+fn kitty_upload_follows_first_uncovered_row_and_preserves_prose() {
+    use ratatui::backend::TestBackend;
+    use ratatui_image::picker::{Picker, ProtocolType};
+
+    let doc = crate::document::Document::parse_with_image_heights(
+        "![](image.png)\n\n正文",
+        &std::collections::HashMap::from([("image.png".to_owned(), 4)]),
+    )
+    .unwrap();
+    let mut model = Model::new(std::path::PathBuf::new(), doc, (80, 24));
+    model.help_visible = true;
+    let mut picker = Picker::halfblocks();
+    picker.set_protocol_type(ProtocolType::Kitty);
+    let protocol = picker.new_resize_protocol(image::DynamicImage::new_rgba8(80, 80));
+    model
+        .image_protocols
+        .insert("image.png".into(), (protocol, 20, 5));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let frame = terminal
+        .draw(|f| {
+            let y = super::overlays::help_rect(f.area()).bottom() - 2;
+            f.buffer_mut().set_string(0, y, "[Image]", Style::default());
+            f.buffer_mut()
+                .set_string(0, y + 4, "正文", Style::default());
+            render_images(&mut model, f, Rect::new(0, y, 80, 5));
+        })
+        .unwrap();
+    let y = super::overlays::help_rect(frame.buffer.area).bottom();
+    assert_eq!(frame.buffer[(0, y - 2)].symbol(), " ");
+    assert_eq!(frame.buffer[(36, y - 1)].symbol(), " ");
+    let first = frame.buffer[(36, y)].symbol();
+    assert!(first.contains("\x1b_G"));
+    assert_eq!(first.matches('\u{10eeee}').count(), 8);
+    assert_eq!(frame.buffer[(0, y + 2)].symbol(), "正");
 }

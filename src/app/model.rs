@@ -76,6 +76,7 @@ pub struct Model {
     /// Local link origins, with scroll position and optional watched answer hash.
     pub(super) link_history: Vec<(PathBuf, usize, Option<u64>)>,
     pub(super) html_source: bool,
+    pub(super) preview_offset: usize,
     pub(super) reader_root: Option<PathBuf>,
     pub(super) source_dir: Option<PathBuf>,
     /// Base directory for resolving relative image paths
@@ -124,8 +125,10 @@ pub struct Model {
     pub picker: Option<Picker>,
     /// Viewport width used when images were last scaled (for detecting resize)
     last_image_scale_width: u16,
+    last_image_scale_height: u16,
     /// Reserved image heights in document layout (terminal rows)
     image_layout_heights: HashMap<String, usize>,
+    pub(super) progressive: super::progressive::Progressive,
     /// True when a resize is pending and expensive work should be paused
     resize_pending: bool,
     /// Short cooldown used only for iTerm2 inline image placeholdering while scrolling
@@ -134,6 +137,8 @@ pub struct Model {
     pub image_mode: Option<ImageMode>,
     /// Current line selection state (mouse drag)
     pub selection: Option<LineSelection>,
+    /// Inclusive anchor and active cells for pointer selections in the reader.
+    pub selection_columns: Option<(usize, usize)>,
     /// Whether inline images are enabled
     pub images_enabled: bool,
     /// Optional maximum content wrap width in columns
@@ -204,6 +209,7 @@ impl Model {
             file_path,
             link_history: Vec::new(),
             html_source: false,
+            preview_offset: 0,
             reader_root: None,
             source_dir: None,
             base_dir: base_dir.clone(),
@@ -228,12 +234,15 @@ impl Model {
             image_protocols: HashMap::new(),
             original_images: HashMap::new(),
             picker: None,
+            last_image_scale_height: 0,
             last_image_scale_width: terminal_size.0,
             image_layout_heights: HashMap::new(),
+            progressive: super::progressive::Progressive::default(),
             resize_pending: false,
             image_scroll_cooldown_ticks: 0,
             image_mode: None,
             selection: None,
+            selection_columns: None,
             images_enabled: true,
             wrap_width: None,
             browse_mode: false,
@@ -288,6 +297,7 @@ impl Model {
 
     /// Load images that are near the viewport (lazy loading with lookahead).
     pub fn load_nearby_images(&mut self) {
+        self.progressive.pending = false;
         if self.resize_pending {
             crate::perf::log_event("image.load_nearby.skip", "resize_pending=true");
             return;
@@ -296,10 +306,21 @@ impl Model {
             crate::perf::log_event("image.load_nearby.skip", "images_enabled=false");
             return;
         }
+        self.sync_reader_cells();
+        if self.use_progressive_images() {
+            self.load_article_images();
+            return;
+        }
         let Some(picker) = &self.picker else { return };
 
-        let current_width = self.viewport.width();
-        let width_changed = self.last_image_scale_width != current_width;
+        let current_width = if crate::reader_mode() {
+            self.layout_width()
+        } else {
+            self.viewport.width()
+        };
+        let width_changed = self.last_image_scale_width != current_width
+            || (crate::reader_mode() && self.last_image_scale_height != self.viewport.height());
+        self.last_image_scale_height = self.viewport.height();
         let use_halfblocks = matches!(picker.protocol_type(), ProtocolType::Halfblocks);
         let quantize_halfblocks = use_halfblocks && !crate::image::supports_truecolor_terminal();
         if width_changed {
@@ -314,7 +335,7 @@ impl Model {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         // target_width_cols is always positive and within u16 range (65% of a u16).
         let target_width_cols = if crate::reader_mode() {
-            current_width.saturating_sub(6).max(1)
+            current_width.saturating_sub(4).max(1)
         } else {
             (f32::from(current_width) * 0.65) as u16
         };
@@ -343,15 +364,16 @@ impl Model {
             }
         };
 
-        // Load images within 2 viewport heights of current position
-        let lookahead = self.viewport.height() as usize * 2;
+        let reader = crate::reader_mode();
+        let height = usize::from(self.viewport.height());
+        let lookahead = if reader { height / 2 } else { height * 2 };
         let vp_start = self.viewport.offset();
-        let vp_end = vp_start + self.viewport.height() as usize;
+        let vp_end = vp_start + height;
         let load_start = vp_start.saturating_sub(lookahead);
         let load_end = vp_end + lookahead;
 
         // Collect image refs to process (avoid borrow issues)
-        let images_to_process: Vec<_> = self
+        let mut images_to_process: Vec<_> = self
             .document
             .images()
             .iter()
@@ -360,8 +382,29 @@ impl Model {
                 let img_end = img_ref.line_range.end;
                 img_end > load_start && img_start < load_end
             })
-            .map(|img_ref| img_ref.src.clone())
+            .map(|image| {
+                let offscreen =
+                    image.line_range.end <= vp_start || image.line_range.start >= vp_end;
+                (offscreen, image.src.clone())
+            })
             .collect();
+        if reader {
+            // Visible images take priority over prefetch, including repeated references.
+            images_to_process.sort_by_key(|(offscreen, _)| *offscreen);
+            let mut keep = HashSet::new();
+            images_to_process.retain(|(_, src)| keep.insert(src.clone()));
+            // A resize must invalidate even the protocols deferred to later frames.
+            self.image_protocols
+                .retain(|src, _| !width_changed && keep.contains(src));
+            self.original_images.retain(|src, _| {
+                let rerender = reader_graphics
+                    && width_changed
+                    && (src.starts_with("html://")
+                        || src.starts_with("math://")
+                        || src.starts_with("mermaid://"));
+                !rerender && keep.contains(src)
+            });
+        }
         crate::perf::log_event(
             "image.load_nearby.begin",
             format!(
@@ -379,7 +422,9 @@ impl Model {
         let mut mermaid_failed = false;
         let mut math_failed = false;
 
-        for src in images_to_process {
+        let mut processed = 0;
+        let mut height_changed = false;
+        for (_, src) in images_to_process {
             // Check if we need to load/reload this image's protocol
             let needs_protocol = match self.image_protocols.get(&src) {
                 None => true,
@@ -387,11 +432,13 @@ impl Model {
             };
 
             if needs_protocol {
+                // Count successes so missing files cannot starve later images.
+                if reader && processed >= 2 {
+                    self.progressive.pending = true;
+                    break;
+                }
                 let html = src.starts_with("html://");
                 let vector = html || src.starts_with("math://") || src.starts_with("mermaid://");
-                if reader_graphics && width_changed && vector {
-                    self.original_images.remove(&src);
-                }
                 // Try to get original image from cache, or load/render
                 let original: Option<DynamicImage> =
                     if let Some(img) = self.original_images.get(&src) {
@@ -471,10 +518,27 @@ impl Model {
                     // Scaled image height is always positive and well within u32 range.
                     let scaled_height_px = (f64::from(img.height()) * scale) as u32;
 
+                    let inline = reader && !vector;
+                    let (cols, rows) = super::figure::figure_size(
+                        (img.width(), img.height()),
+                        font_size,
+                        current_width,
+                        self.viewport.height(),
+                    );
+                    let (scaled_width, scaled_height) = if inline {
+                        (
+                            (u32::from(cols) * u32::from(font_size.0)).min(img.width()),
+                            (u32::from(rows) * u32::from(font_size.1)).min(img.height()),
+                        )
+                    } else {
+                        (effective_width, scaled_height_px)
+                    };
                     let mut scaled = img.resize(
-                        effective_width,
-                        scaled_height_px,
-                        if use_halfblocks {
+                        scaled_width.max(1),
+                        scaled_height.max(1),
+                        if inline {
+                            image::imageops::FilterType::Triangle
+                        } else if use_halfblocks {
                             image::imageops::FilterType::CatmullRom
                         } else {
                             image::imageops::FilterType::Nearest
@@ -489,13 +553,26 @@ impl Model {
                     // protocol doesn't stretch a small equation to fill the
                     // full viewport width.
                     #[allow(clippy::cast_possible_truncation)]
-                    let render_cols = if natural {
+                    let render_cols = if inline {
+                        cols
+                    } else if natural {
                         let cols = effective_width / u32::from(font_size.0);
                         (cols.max(1) as u16).min(target_width_cols)
                     } else {
                         target_width_cols
                     };
-                    let (width_cols, height_rows) = protocol_render_size(&protocol, render_cols);
+                    let (width_cols, height_rows) = if inline {
+                        (cols, rows)
+                    } else {
+                        protocol_render_size(&protocol, render_cols)
+                    };
+                    processed += 1;
+                    if reader {
+                        // Evict pixels independently of the measured document layout.
+                        let rows = usize::from(height_rows);
+                        height_changed |=
+                            self.image_layout_heights.insert(src.clone(), rows) != Some(rows);
+                    }
                     self.image_protocols
                         .insert(src.clone(), (protocol, width_cols, height_rows));
                     crate::perf::log_event(
@@ -516,6 +593,15 @@ impl Model {
         }
         if math_failed {
             self.show_toast(ToastLevel::Warning, "Math render failed, showing text");
+        }
+
+        if reader {
+            if mermaid_failed || math_failed || height_changed {
+                self.reflow_layout();
+                // Reflow can bring new references into the viewport.
+                self.progressive.pending = true;
+            }
+            return;
         }
 
         let current_layout_heights: HashMap<String, usize> = self
@@ -688,22 +774,42 @@ impl Model {
         let max_width = self.max_doc_width();
         let mermaid = self.should_render_mermaid_as_images();
         let math = self.should_render_math_as_images();
-        if let Ok(document) = Document::parse_with_all_options_widths(
-            self.document.source(),
-            wrap_width,
-            max_width,
-            &self.image_layout_heights,
-            &crate::document::DiagramRenderOpts {
-                html_as_images: mermaid && crate::reader_mode() && !self.html_source,
-                mermaid_as_images: mermaid,
-                failed_mermaid_srcs: &self.failed_mermaid_srcs,
-                math_as_images: math,
-                failed_math_srcs: &self.failed_math_srcs,
-                no_inline_math: self.no_inline_math,
-            },
-        ) {
+        if let Some(images) = &self.progressive.markdown {
+            self.image_layout_heights = self.article_heights(images);
+        }
+        let parsed = if let Some(article) = &self.document.article {
+            if self.html_source {
+                let mut source = Document::from_plain_text(&article.original);
+                source.article = Some(article.clone());
+                Ok(source)
+            } else {
+                let heights = self.article_heights(&article.images);
+                Ok(article.layout(wrap_width, max_width, &heights))
+            }
+        } else {
+            Document::parse_with_all_options_widths(
+                self.document.source(),
+                wrap_width,
+                max_width,
+                &self.image_layout_heights,
+                &crate::document::DiagramRenderOpts {
+                    html_as_images: mermaid && crate::reader_mode() && !self.html_source,
+                    mermaid_as_images: mermaid,
+                    failed_mermaid_srcs: &self.failed_mermaid_srcs,
+                    math_as_images: math,
+                    failed_math_srcs: &self.failed_math_srcs,
+                    no_inline_math: self.no_inline_math,
+                },
+            )
+        };
+        if let Ok(document) = parsed {
+            if crate::reader_mode() {
+                self.viewport.reflow_reader(&self.document, &document);
+                self.clear_selection();
+            } else {
+                self.viewport.set_total_lines(document.line_count());
+            }
             self.document = document;
-            self.viewport.set_total_lines(self.document.line_count());
             self.toc_scroll_offset = self.toc_scroll_offset.min(self.max_toc_scroll_offset());
             let allow_short = self.search_allow_short;
             refresh_search_matches(self, false, allow_short);
@@ -778,6 +884,15 @@ impl Model {
         };
         let is_md = is_markdown_ext(&path.to_string_lossy());
         let content = crate::document::prepare_content(path, text.clone());
+        if crate::reader_mode()
+            && let Some(article) = crate::document::article::Article::parse(path, &content)
+        {
+            return Ok(article.layout(
+                wrap_width,
+                max_width,
+                &self.article_heights(&article.images),
+            ));
+        }
         let was_wrapped = content != text;
         // Use the markdown parser for .md files and for files that
         // prepare_content wrapped in code fences (code/csv/image).
@@ -819,6 +934,9 @@ impl Model {
             .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
         self.document = document;
 
+        self.html_source = false;
+        self.preview_offset = 0;
+        self.progressive = super::progressive::Progressive::default();
         // Clear image caches for old file
         self.image_protocols.clear();
         self.original_images.clear();
@@ -946,6 +1064,12 @@ impl Model {
         let document = self.document_from_bytes(&path, raw_bytes)?;
         self.document = document;
 
+        self.progressive = super::progressive::Progressive::default();
+        self.image_protocols
+            .retain(|key, _| !key.starts_with("article://"));
+        if self.document.article.is_some() && self.html_source {
+            self.reflow_layout();
+        }
         // Invalidate cached mermaid/math images whose source text changed.
         let new_html = self.document.html_sources().clone();
         self.invalidate_changed_mermaid_caches(&old_html, &new_html);
@@ -998,10 +1122,44 @@ impl Model {
         Some(start..=end)
     }
 
+    /// Half-open display columns, in document order even for backwards drags.
+    pub fn selected_columns(&self, line: usize) -> Option<std::ops::Range<usize>> {
+        let rows = self.selection_range()?;
+        if !rows.contains(&line) {
+            return None;
+        }
+        let Some((anchor, active)) = self.selection_columns else {
+            return Some(0..usize::MAX);
+        };
+        let selection = self.selection?;
+        let (start, end) = if rows.start() == rows.end() {
+            (anchor.min(active), anchor.max(active))
+        } else if selection.anchor < selection.active {
+            (anchor, active)
+        } else {
+            (active, anchor)
+        };
+        let left = if line == *rows.start() { start } else { 0 };
+        let right = if line == *rows.end() {
+            end.saturating_add(1)
+        } else {
+            usize::MAX
+        };
+        Some(left..right)
+    }
+
     pub fn selected_text(&self) -> Option<(String, usize)> {
         let range = self.selection_range()?;
         let mut lines = Vec::new();
         for idx in range {
+            if self.selection_columns.is_some() {
+                if let Some(line) = self.document.line_at(idx)
+                    && let Some(text) = selected_cells(line, self.selected_columns(idx)?)
+                {
+                    lines.push(text);
+                }
+                continue;
+            }
             // Code block body lines: copy the original source, not the
             // (possibly truncated, frame-decorated) rendered text.
             if let Some(raw) = self.document.code_block_raw_line(idx) {
@@ -1020,7 +1178,9 @@ impl Model {
                 }
             }
         }
-        if lines.is_empty() {
+        if lines.is_empty()
+            || (self.selection_columns.is_some() && lines.iter().all(String::is_empty))
+        {
             return None;
         }
         let count = lines.len();
@@ -1035,15 +1195,17 @@ impl Model {
 
     pub const fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_columns = None;
     }
 
     fn clamp_selection(&mut self) {
         let Some(selection) = self.selection else {
+            self.selection_columns = None;
             return;
         };
         let line_count = self.document.line_count();
         if line_count == 0 {
-            self.selection = None;
+            self.clear_selection();
             return;
         }
         let max = line_count.saturating_sub(1);
@@ -1054,6 +1216,90 @@ impl Model {
         };
         self.selection = Some(clamped);
     }
+}
+
+fn selected_cells(
+    line: &crate::document::RenderedLine,
+    cols: std::ops::Range<usize>,
+) -> Option<String> {
+    use crate::document::LineType;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut text = line.content();
+    let mut column = 0;
+    match line.line_type() {
+        LineType::Image => return None,
+        LineType::CodeBlock if text.starts_with(['┌', '└']) => return None,
+        LineType::CodeBlock => {
+            // Framed code stores the left border and right padding in separate spans.
+            if let Some([first, .., last]) = line.spans()
+                && first.text() == "│ "
+                && last.text().ends_with(" │")
+            {
+                column = first.text().width();
+                text = text.strip_prefix(first.text())?.strip_suffix(last.text())?;
+            }
+        }
+        _ => {}
+    }
+    let mut result = String::new();
+    for cluster in text.graphemes(true) {
+        if column >= cols.end {
+            break;
+        }
+        let width = cluster.width();
+        column += width;
+        if width > 0 && column > cols.start {
+            result.push_str(cluster);
+        }
+    }
+    Some(result)
+}
+
+#[test]
+fn selected_cells_keep_clusters_and_skip_images() {
+    use crate::document::{LineType, RenderedLine};
+
+    let line = RenderedLine::new("a界e\u{301}👩‍💻z".into(), LineType::Paragraph);
+    assert_eq!(selected_cells(&line, 2..5).as_deref(), Some("界e\u{301}👩‍💻"));
+    let image = RenderedLine::new("loading".into(), LineType::Image);
+    assert_eq!(selected_cells(&image, 0..usize::MAX), None);
+}
+
+#[test]
+fn selected_cells_exclude_code_frames_and_preserve_indentation() {
+    let document = Document::parse_with_layout("```\n  abc\n```", 80).unwrap();
+    let line = (0..document.line_count())
+        .filter_map(|idx| document.line_at(idx))
+        .find(|line| line.content().contains("abc"))
+        .unwrap();
+    assert_eq!(
+        selected_cells(line, 0..usize::MAX).as_deref(),
+        Some("  abc")
+    );
+    assert_eq!(selected_cells(line, 5..7).as_deref(), Some("bc"));
+}
+
+#[test]
+fn selected_columns_follow_drag_direction_and_clear() {
+    let mut model = Model {
+        document: Document::parse("first\n\nsecond").unwrap(),
+        selection: Some(LineSelection {
+            anchor: 2,
+            active: 0,
+            state: SelectionState::Finalized,
+        }),
+        selection_columns: Some((1, 3)),
+        ..Model::default()
+    };
+    assert_eq!(model.selected_columns(0), Some(3..usize::MAX));
+    assert_eq!(model.selected_columns(1), Some(0..usize::MAX));
+    assert_eq!(model.selected_columns(2), Some(0..2));
+    assert_eq!(model.selected_columns(3), None);
+    assert_eq!(model.selected_text(), Some(("st\n\nse".into(), 3)));
+    model.clear_selection();
+    assert_eq!(model.selection_columns, None);
 }
 
 fn protocol_render_size(
@@ -1132,6 +1378,7 @@ impl Default for Model {
             file_path: PathBuf::new(),
             link_history: Vec::new(),
             html_source: false,
+            preview_offset: 0,
             reader_root: None,
             source_dir: None,
             base_dir: PathBuf::from("."),
@@ -1156,12 +1403,15 @@ impl Default for Model {
             image_protocols: HashMap::new(),
             original_images: HashMap::new(),
             picker: None,
+            last_image_scale_height: 0,
             last_image_scale_width: 80,
             image_layout_heights: HashMap::new(),
+            progressive: super::progressive::Progressive::default(),
             resize_pending: false,
             image_scroll_cooldown_ticks: 0,
             image_mode: None,
             selection: None,
+            selection_columns: None,
             images_enabled: true,
             wrap_width: None,
             browse_mode: false,

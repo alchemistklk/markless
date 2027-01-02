@@ -100,10 +100,16 @@ pub enum Message {
     HoverLink(Option<String>),
     /// Start a line selection (mouse down)
     StartSelection(usize),
+    /// Start a selection at a rendered line and display column
+    StartSelectionAt(usize, usize),
     /// Update a line selection (mouse drag)
     UpdateSelection(usize),
+    /// Update a selection at a rendered line and display column
+    UpdateSelectionAt(usize, usize),
     /// Finish a line selection (mouse up)
     EndSelection(usize),
+    /// Finish a selection at a rendered line and display column
+    EndSelectionAt(usize, usize),
     /// Clear current selection
     ClearSelection,
 
@@ -181,6 +187,15 @@ pub fn update(mut model: Model, msg: Message) -> Model {
             | Message::ForceReload
             | Message::HoverLink(_)
     );
+    // The URL belongs to the last mouse hit. Navigation can replace the
+    // content under a stationary pointer, even at the same scroll offset.
+    if !matches!(
+        msg,
+        Message::HoverLink(_) | Message::Redraw | Message::ToggleWatch
+    ) {
+        model.hovered_link_url = None;
+    }
+
     // Reset confirmation flags on any action other than the confirmed one.
     // EditorSave preserves quit/exit flags so Ctrl+S can complete a pending quit/exit.
     if !matches!(msg, Message::Quit | Message::EditorSave) {
@@ -311,8 +326,16 @@ pub fn update(mut model: Model, msg: Message) -> Model {
         // File watching
         Message::ToggleHtml => {
             model.clear_selection();
+            if !model.html_source {
+                model.preview_offset = model.viewport.offset();
+            }
             model.html_source = !model.html_source;
             model.reflow_layout();
+            if model.html_source {
+                model.viewport.go_to_top();
+            } else {
+                model.viewport.go_to_line(model.preview_offset);
+            }
             let label = if model.html_source {
                 "HTML 源码 · v 返回预览"
             } else {
@@ -420,15 +443,23 @@ pub fn update(mut model: Model, msg: Message) -> Model {
         Message::HoverLink(url) => {
             model.hovered_link_url = url;
         }
-        Message::StartSelection(line) => {
+        Message::StartSelection(line) | Message::StartSelectionAt(line, _) => {
+            model.selection_columns = match msg {
+                Message::StartSelectionAt(_, col) => Some((col, col)),
+                _ => None,
+            };
             model.selection = Some(LineSelection {
                 anchor: line,
                 active: line,
                 state: SelectionState::Pending,
             });
         }
-        Message::UpdateSelection(line) => {
+        Message::UpdateSelection(line) | Message::UpdateSelectionAt(line, _) => {
             if let Some(selection) = model.selection {
+                if let Message::UpdateSelectionAt(_, col) = msg {
+                    model.selection_columns =
+                        model.selection_columns.map(|(anchor, _)| (anchor, col));
+                }
                 model.selection = Some(LineSelection {
                     anchor: selection.anchor,
                     active: line,
@@ -436,8 +467,12 @@ pub fn update(mut model: Model, msg: Message) -> Model {
                 });
             }
         }
-        Message::EndSelection(line) => {
+        Message::EndSelection(line) | Message::EndSelectionAt(line, _) => {
             if let Some(selection) = model.selection {
+                if let Message::EndSelectionAt(_, col) = msg {
+                    model.selection_columns =
+                        model.selection_columns.map(|(anchor, _)| (anchor, col));
+                }
                 model.selection = Some(LineSelection {
                     anchor: selection.anchor,
                     active: line,
@@ -719,5 +754,23 @@ pub(super) fn refresh_search_matches(model: &mut Model, jump_to_first: bool, all
     } else if let Some(idx) = model.search_match_index {
         let clamped = idx.min(model.search_matches.len() - 1);
         model.search_match_index = Some(clamped);
+    }
+}
+
+#[test]
+fn hover_survives_redraw_until_navigation_or_a_new_hit() {
+    let url = "https://example.com";
+    for action in [
+        Message::ScrollDown(1),
+        Message::Resize(100, 30),
+        Message::FileChanged,
+        Message::TocClick(0),
+        Message::FollowLinkAtLine(0, Some(1)),
+        Message::HoverLink(None),
+    ] {
+        let model = update(Model::default(), Message::HoverLink(Some(url.into())));
+        let model = update(model, Message::Redraw);
+        assert_eq!(model.hovered_link_url.as_deref(), Some(url));
+        assert_eq!(update(model, action).hovered_link_url, None);
     }
 }
